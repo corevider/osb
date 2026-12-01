@@ -3936,6 +3936,51 @@ test('importing previews the changes, keeps your own positions, applies once and
   assert.equal(f.Settings.profile.hunt.radius, 400); assert.equal(f.Settings.profile.mastery.enabled, false); assert.equal(f.ProfileShare.hasBackup(), false);
   f.Hunt.running = true; f.ProfileShare.pending = preview; assert.equal(f.ProfileShare.apply(), false); assert.equal(f.Settings.profile.hunt.radius, 400, 'not while hunting');
 });
+test('a large full backup imports whole, and its positions load only when asked for', async () => {
+  const sender = shareFixture(), q = sender.Settings.profile;
+  for (let id = 1; id <= 8000; id++) q.items.rules[id] = { pick: 'no', act: 'sell' };
+  q.potion.restock.route = Array.from({ length: 900 }, (_, i) => ({ regionId: 5, x: i, y: 0, z: 1 }));
+  q.items.gear.shield = 'their-shield'; q.lure.points = [{ regionId: 1, x: 400, y: 0, z: 100 }]; q.trace.name = 'Leader';
+  const backup = JSON.stringify({ app: 'sro-bot-lean', version: '1.2.294', profile: q }, null, 2);
+  assert.ok(backup.length > 330 * 1024, 'bigger than the reported files');
+  const f = fixture(), p = f.Settings.profile; p.hunt.center = { regionId: 99, x: 1, y: 1, z: 1 };
+  const kept = await f.ProfileShare.preview(backup);
+  assert.equal(Object.keys(kept.next.items.rules).length, 8000, 'no rule is dropped'); assert.equal(kept.next.hunt.center.regionId, 99); assert.equal(kept.next.potion.restock.route.length, 0);
+  assert.equal(kept.backup, true); assert.match(f.ProfileShare.summary(kept.rows, kept), /tick "Also load positions"/);
+  const full = await f.ProfileShare.preview(backup, true);
+  assert.match(f.ProfileShare.summary(full.rows, full), /loaded from the backup/);
+  f.ProfileShare.pending = full; assert.equal(f.ProfileShare.apply(), true);
+  assert.deepEqual(plain(f.Settings.profile), plain(f.botProfile(plain(q))), 'everything in the backup came back');
+  assert.equal(f.ProfileShare.undo(), true); assert.equal(f.Settings.profile.hunt.center.regionId, 99);
+  assert.deepEqual(plain(f.Settings.profile.items.rules), {});
+});
+test('loading positions keeps your own where the file has none or a broken one', async () => {
+  const sender = shareFixture(), f = fixture(), p = f.Settings.profile; p.hunt.center = { regionId: 99, x: 1, y: 1, z: 1 };
+  p.macro.buffSets = [{ id: 4, name: 'Mine', weapon: 'k', shield: null }];
+  const share = await f.ProfileShare.preview(await sender.ProfileShare.encode(sender.ProfileShare.text(true)), true);
+  assert.equal(share.next.hunt.center.regionId, 99); assert.equal(share.next.macro.buffSets[0].name, 'Mine');
+  assert.equal(share.backup, false); assert.equal(share.positions, false);
+  const broken = await f.ProfileShare.preview(JSON.stringify({ app: 'nixxane-bot', profile: { hunt: { center: 'here' }, macro: { buffSets: [null] }, potion: { restock: { route: [1], vendor: 5, town: { gate: {} } } }, items: { gear: 3 }, wardrobe: [] } }), true);
+  assert.equal(broken.backup, false); assert.equal(broken.next.hunt.center.regionId, 99); assert.equal(broken.next.macro.buffSets[0].name, 'Mine'); assert.deepEqual(plain(broken.next.potion.restock.route), []);
+});
+test('an OSB full backup with positions also restores the hunting area; without the tick your own stays', async () => {
+  const sender = shareFixture(), q = sender.Settings.profile;
+  q.hunt.polygon = { on: true, corners: [{ regionId: 5, x: 10, y: 0, z: 10 }, { regionId: 5, x: 90, y: 0, z: 10 }, { regionId: 5, x: 50, y: 0, z: 90 }] };
+  const backup = JSON.stringify({ app: 'osb', version: '2.0.20', profile: q });
+  const f = fixture(), p = f.Settings.profile; p.hunt.polygon = { on: true, corners: [{ regionId: 7, x: 1, y: 0, z: 1 }, { regionId: 7, x: 9, y: 0, z: 1 }, { regionId: 7, x: 5, y: 0, z: 9 }] };
+  const kept = await f.ProfileShare.preview(backup);
+  assert.equal(kept.next.hunt.polygon.corners[0].regionId, 7, 'without the tick the hunting area is yours');
+  const full = await f.ProfileShare.preview(backup, true);
+  assert.equal(full.positions, true); assert.deepEqual(plain(full.next.hunt.polygon), plain(q.hunt.polygon), 'with the tick it comes from the backup');
+  const broken = await f.ProfileShare.preview(JSON.stringify({ app: 'osb', profile: { hunt: { polygon: 'here' } } }), true);
+  assert.equal(broken.next.hunt.polygon.corners[0].regionId, 7, 'a broken one keeps yours');
+});
+test('an import is refused when the previous settings cannot be kept for undo', async () => {
+  const sender = shareFixture(), f = fixture();
+  f.ProfileShare.pending = await f.ProfileShare.preview(sender.ProfileShare.text(true));
+  f.win.localStorage.setItem = () => { throw Error('full'); };
+  assert.equal(f.ProfileShare.apply(), false); assert.equal(f.Settings.profile.hunt.radius, 400);
+});
 test('an import is parsed as data: wrong files, prototype keys, wrong types and unknown fields are refused or dropped', async () => {
   const f = fixture(), share = obj => JSON.stringify({ app: 'osb', format: 1, profile: obj });
   await assert.rejects(f.ProfileShare.preview(''), /Paste a share code/);
@@ -3943,7 +3988,7 @@ test('an import is parsed as data: wrong files, prototype keys, wrong types and 
   await assert.rejects(f.ProfileShare.preview(JSON.stringify({ app: 'other', profile: {} })), /not an OSB settings share/);
   await assert.rejects(f.ProfileShare.preview('{"app":"osb","profile":{"hunt":{"__proto__":{"polluted":true}}}}'), /not allowed/);
   await assert.rejects(f.ProfileShare.preview('osb0:@@@'), /damaged/);
-  await assert.rejects(f.ProfileShare.preview('x'.repeat(300001)), /too large/);
+  await assert.rejects(f.ProfileShare.preview('x'.repeat(2000001)), /too large/);
   assert.equal({}.polluted, undefined);
   const odd = await f.ProfileShare.preview(share({ hunt: { radius: 'huge', chase: 650, extra: 1 }, evil: { a: 1 }, potion: { hp: { pct: 'x', on: false } } }));
   assert.equal(odd.next.hunt.radius, 400, 'a wrong type falls back to the default'); assert.equal(odd.next.hunt.chase, 650); assert.equal('extra' in odd.next.hunt, false); assert.equal('evil' in odd.next, false);
@@ -5261,7 +5306,7 @@ test('leveling moves to the next town once its gear tier opens: town trip, statu
   f.Leveling.moveTick();
   assert.equal(f.Leveling.move, null);
   assert.equal(c.arrival.x, 1500, 'the town trips now go to Donwhang');
-  assert.equal(c.gate.refObjId, 703);
+  assert.equal(c.smith.refObjId, 702);
   assert.equal(f.Leveling.nextTown(12), null, 'and it stays there');
   assert.ok(f.Town.trip, 'a first town trip starts right there');
   assert.match(f.Town.lastTrip.why, /first visit to Donwhang/);
@@ -5585,6 +5630,57 @@ test('the new buff scroll switches are off by default and old saved scroll setti
   const old = f.botProfile({ scroll: { damageInc: true } }).scroll;
   assert.equal(old.damageInc, true); assert.equal(old.hpUp, false); assert.equal(old.dodge, false);
 });
+test('Item mall HP+/MP+ potions keep the HP and MP increase buffs, biggest first', () => {
+  const f = fixture();
+  Object.assign(f.Settings.profile.scroll, { hpUp: true, mpUp: true });
+  f.World.applyGameplay({ ...f.World.gp, inventory: [
+    { slot: 13, refObjId: 3771, typeFlags: 3820, quantity: 5, name: 'HP+800 potion' },
+    { slot: 14, refObjId: 3773, typeFlags: 3820, quantity: 5, name: 'HP+1900 potion' },
+    { slot: 15, refObjId: 3779, typeFlags: 3820, quantity: 5, name: 'MP+1900 potion' }] });
+  f.Hunt.start();
+  const uses = () => f.commands.filter(c => c.kind === 'item-use').map(c => c.slot);
+  f.ScrollBuff.tick();
+  assert.deepEqual(uses(), [14], 'the HP+1900 potion is used before the HP+800 one');
+  f.advance(500);
+  f.World.applyGameplay({ ...f.World.gp, attachedEffects: [{ gid: 1, skill: 3114 }] });
+  f.ScrollBuff.tick();
+  assert.deepEqual(uses(), [14, 15], 'its buff confirms the HP kind, then the MP+1900 potion goes');
+  f.advance(500);
+  f.World.applyGameplay({ ...f.World.gp, attachedEffects: [{ gid: 1, skill: 3114 }, { gid: 1, skill: 3120 }] });
+  f.ScrollBuff.tick();
+  assert.equal(uses().length, 2, 'both buffs active: nothing more is used');
+  assert.match(f.ScrollBuff.message, /active/);
+  assert.equal(f.Potion.count('hp') + f.Potion.count('mp'), 0, 'they are buff items, never recovery potions');
+});
+test('the later mall HP+2000 and MP+2000 potions are used, their buffs found by name or learned from the first use', () => {
+  const f = fixture();
+  Object.assign(f.Settings.profile.scroll, { hpUp: true, mpUp: true });
+  // The HP buff is in the catalogue under its name symbol; the MP one is not.
+  f.World.rebuildCatalog([...f.World.catalog.values(), { id: 40001, group: 9001, level: 1, name: 'HP+2000', nameSymbol: 'SN_ITEM_MALL_HP_INC_2000_POTION' }]);
+  f.World.applyGameplay({ ...f.World.gp, inventory: [
+    { slot: 13, refObjId: 3771, typeFlags: 3820, quantity: 5, name: 'HP+800 potion' },
+    { slot: 14, refObjId: 51782, typeFlags: 3820, quantity: 5, name: 'HP+2000 potion' },
+    { slot: 15, refObjId: 51784, typeFlags: 3820, quantity: 5, name: 'MP+2000 potion' }] });
+  f.Hunt.start();
+  const uses = () => f.commands.filter(c => c.kind === 'item-use').map(c => c.slot);
+  f.ScrollBuff.tick();
+  assert.deepEqual(uses(), [14], 'the HP+2000 potion goes before the HP+800 one');
+  f.advance(500);
+  f.World.applyGameplay({ ...f.World.gp, attachedEffects: [{ gid: 1, skill: 40001 }] });
+  f.ScrollBuff.tick();
+  assert.equal(f.ScrollBuff.active('hpUp'), true, 'the catalogue name confirms the HP buff');
+  assert.deepEqual(uses(), [14, 15], 'then the MP+2000 potion');
+  f.advance(500);
+  f.World.applyGameplay({ ...f.World.gp, attachedEffects: [{ gid: 1, skill: 40001 }, { gid: 1, skill: 40003 }] });
+  f.ScrollBuff.tick();
+  assert.equal(f.ScrollBuff.active('mpUp'), true, 'the one new buff after the use is learned as the MP+2000 buff');
+  assert.equal(f.ScrollBuff.pending, null);
+  f.advance(60000); f.ScrollBuff.tick();
+  assert.equal(uses().length, 2, 'both active: nothing is used again');
+  f.World.applyGameplay({ ...f.World.gp, attachedEffects: [{ gid: 1, skill: 40001 }] });
+  f.ScrollBuff.tick();
+  assert.deepEqual(uses(), [14, 15, 15], 'when the MP buff runs out the potion is used again');
+});
 test('reverse return scrolls have one switch: the Item mall one; an old merchant switch carries over', () => {
   const f = fixture();
   f.Settings.profile.potion.restock.reverse.on = true;
@@ -5634,7 +5730,7 @@ test('a town trip without a reverse scroll buys one from the mall, then reverses
   f.advance(1000);
   f.World.applyGameplay({ ...gp, inventory: [...gp.inventory, { slot: 20, refObjId: 3795, typeFlags: 0x19ec, quantity: 1, name: 'Reverse' }], itemMall: { ...gp.itemMall, revision: 2, silk: 36 } });
   f.Town.tick();
-  assert.equal(f.Town.trip.phase, 'walk-gate', 'with the scroll bought the trip goes to reverse');
+  assert.equal(f.Town.trip.phase, 'reverse', 'with the scroll bought the trip goes to reverse');
   assert.equal(f.MallBuyer.spentSilk, 14);
 
   f = setup(); f.Settings.profile.mall.budgetSilk = 0;
@@ -6302,7 +6398,7 @@ test('a town can be chosen and set up from anywhere, with the arrival point wher
   f.World.gp.pose = { regionId: 1, x: 100, y: 0, z: 100 };
   assert.equal(f.Town.autoSetup(false, 'KT') && c.arrival.regionId, 23687, 'chosen town is set up although the character is far away');
   assert.deepEqual([c.arrival.x, c.arrival.y, c.arrival.z], [1138, 250, 153], 'Hotan arrival is the recall spawn from the server data');
-  assert.equal(c.storage.refObjId, 2083); assert.equal(c.gate.refObjId, 2096); assert.equal(f.Town.validate().includes('Save missing town services'), false);
+  assert.equal(c.storage.refObjId, 2083); assert.equal(f.Town.validate().includes('Save missing town services'), false);
   const other = f.Town.autoSetup(true, 'CH');
   assert.equal(other.town, 'Jangan'); assert.deepEqual([c.arrival.regionId, c.arrival.x, c.arrival.z], [25000, 969, 1369]); assert.equal(c.vendor.refObjId, 2005);
   for (const town of f.Town.towns) assert.ok(town.arrival && Number.isFinite(town.arrival.x), town.name + ' has an arrival point');
@@ -6317,10 +6413,10 @@ test('automatic town setup detects the town and fills only what is missing', () 
   assert.equal(f.Town.detect(at(1, 100, 100)), null);
   f.Hunt.running = true; assert.equal(f.Town.autoSetup(), null); assert.equal(c.arrival, null); f.Hunt.running = false;
   const done = f.Town.autoSetup();
-  assert.equal(done.town, 'Hotan'); assert.deepEqual(JSON.parse(JSON.stringify(done.saved)), ['arrival point', 'warehouse', 'potion merchant', 'repair merchant', 'world statue']);
+  assert.equal(done.town, 'Hotan'); assert.deepEqual(JSON.parse(JSON.stringify(done.saved)), ['arrival point', 'warehouse', 'potion merchant', 'repair merchant']);
   assert.equal(c.arrival.regionId, 23687); assert.equal(c.storage.refObjId, 2083); assert.equal(c.vendor.refObjId, 2074);
-  assert.equal(c.smith.refObjId, 2072); assert.equal(c.gate.refObjId, 2096); assert.equal(f.Town.validate().includes('Save missing town services'), false);
-  for (const role of ['storage', 'vendor', 'smith', 'gate']) {
+  assert.equal(c.smith.refObjId, 2072); assert.equal(f.Town.validate().includes('Save missing town services'), false);
+  for (const role of ['storage', 'vendor', 'smith']) {
     const npc = c[role].npc, spot = c[role];
     const gap = Math.hypot(spot.x - npc.x, spot.z - npc.z); assert.ok(gap >= 39 && gap <= 81, role + ' stands a few metres from the NPC');
     assert.equal(spot.regionId, npc.regionId);
@@ -6328,27 +6424,27 @@ test('automatic town setup detects the town and fills only what is missing', () 
   c.vendor = { ...c.vendor, name: 'Mine' }; c.smith = null;
   assert.deepEqual(JSON.parse(JSON.stringify(f.Town.autoSetup().saved)), ['repair merchant']); assert.equal(c.vendor.name, 'Mine', 'saved services are kept');
   assert.equal(f.Town.autoSetup().saved.length, 0); assert.match(f.Town.message, /already saved/);
-  assert.equal(f.Town.autoSetup(true).saved.length, 5); assert.equal(c.vendor.name, 'Hotan potion merchant');
+  assert.equal(f.Town.autoSetup(true).saved.length, 4); assert.equal(c.vendor.name, 'Hotan potion merchant');
   f.World.gp.pose = at(25000, 900, 900); const other = f.Town.autoSetup();
-  assert.equal(other.town, 'Jangan'); assert.equal(other.saved.length, 5, 'an arrival point from another town replaces everything');
-  assert.equal(c.arrival.regionId, 25000); assert.equal(c.gate.refObjId, 2094);
+  assert.equal(other.town, 'Jangan'); assert.equal(other.saved.length, 4, 'an arrival point from another town replaces everything');
+  assert.equal(c.arrival.regionId, 25000); assert.equal(c.gate, null, 'no statue is saved');
   f.World.gp.pose = at(1, 100, 100); const before = JSON.stringify(c); assert.equal(f.Town.autoSetup(), null); assert.equal(JSON.stringify(c), before);
   assert.match(f.Town.message, /no known town around you/);
 });
 test('choosing a town sets it up, and the same town only fills what is missing', () => {
-  const f = fixture(), c = f.Town.cfg(), roles = ['arrival', 'storage', 'vendor', 'smith', 'gate'];
+  const f = fixture(), c = f.Town.cfg(), roles = ['arrival', 'storage', 'vendor', 'smith'];
   f.World.gp.pose = { regionId: 1, x: 100, y: 0, z: 100 };
-  assert.equal(f.Town.choose('KT').saved.length, 5, 'a new town fills all five');
+  assert.equal(f.Town.choose('KT').saved.length, 4, 'a new town fills all four');
   assert.equal(c.arrival.regionId, 23687); assert.equal(c.vendor.name, 'Hotan potion merchant');
   c.vendor = { ...c.vendor, name: 'Mine' }; c.smith = null;
   assert.deepEqual(JSON.parse(JSON.stringify(f.Town.choose('KT').saved)), ['repair merchant']);
   assert.equal(c.vendor.name, 'Mine', 'the same town keeps a hand-edited service');
-  assert.equal(f.Town.choose('CH').saved.length, 5, 'another town replaces everything');
+  assert.equal(f.Town.choose('CH').saved.length, 4, 'another town replaces everything');
   assert.equal(c.arrival.regionId, 25000); assert.equal(c.vendor.refObjId, 2005);
-  assert.ok(roles.every(role => c[role]));
+  assert.ok(roles.every(role => c[role])); assert.equal(c.gate, null, 'no world statue is saved');
 });
 test('a town chosen while setup is blocked is applied when the town cycle is switched on', () => {
-  const f = fixture(), c = f.Town.cfg(), roles = ['arrival', 'storage', 'vendor', 'smith', 'gate'];
+  const f = fixture(), c = f.Town.cfg(), roles = ['arrival', 'storage', 'vendor', 'smith'];
   f.World.gp.pose = { regionId: 1, x: 100, y: 0, z: 100 };
   f.Hunt.running = true;
   assert.equal(f.Town.choose('KT'), null); assert.equal(c.arrival, null); assert.equal(f.Town.pendingTown, 'KT');
@@ -6367,12 +6463,12 @@ test('switching the town cycle on fills what is missing from the arrival point t
   const f = fixture(), c = f.Town.cfg(), at = (regionId, x, z) => ({ regionId, x, y: 243, z });
   f.World.gp.pose = at(25000, 900, 900);
   assert.equal(f.Town.fillMissing('').town, 'Jangan', 'nothing saved: the town around the character');
-  assert.equal(c.arrival.regionId, 25000); assert.equal(c.gate.refObjId, 2094);
+  assert.equal(c.arrival.regionId, 25000); assert.equal(c.gate, null, 'no world statue is saved');
   f.World.gp.pose = at(1, 100, 100);
-  c.vendor = { ...c.vendor, name: 'Mine' }; c.smith = null; c.gate = null;
-  assert.deepEqual(JSON.parse(JSON.stringify(f.Town.fillMissing('').saved)), ['repair merchant', 'world statue']);
+  c.vendor = { ...c.vendor, name: 'Mine' }; c.smith = null;
+  assert.deepEqual(JSON.parse(JSON.stringify(f.Town.fillMissing('').saved)), ['repair merchant']);
   assert.equal(c.vendor.name, 'Mine'); assert.equal(c.arrival.regionId, 25000, 'the saved arrival point decides the town');
-  assert.equal(f.Town.fillMissing(''), null);
+  assert.equal(f.Town.fillMissing(''), null, 'without a saved world statue nothing is missing');
   const g = fixture(); g.World.gp.pose = at(1, 100, 100);
   assert.equal(g.Town.fillMissing(''), null, 'no known town anywhere fills nothing'); assert.equal(g.Town.cfg().arrival, null);
   assert.match(g.Town.message, /no known town around you/);
@@ -6387,14 +6483,17 @@ test('town cycle recalls, confirms pet storage and purchases, repairs, reverses 
     if (f.Town.trip) phases.push(f.Town.trip.phase);
     while (handled < commands.length) {
       const c = commands[handled++];
-      if (c.kind === 'item-use') {
+      if (c.reverseChoice !== undefined) {
+        assert.deepEqual({ ...c }, { kind: 'item-use', slot: 14, reverseChoice: 2 }); gp.inventory.find(i => i.slot === 14).quantity--;
+        f.bus.emit('phase', 'entering-world'); f.bus.emit('reset'); gp.pose.x = 700;
+      } else if (c.kind === 'item-use') {
         assert.equal(c.slot, 13); gp.inventory.find(i => i.slot === 13).quantity--;
         f.bus.emit('phase', 'entering-world'); f.bus.emit('reset');
         gp.pose.x = 100; f.Navigation.install(navProduct());
       } else if (c.kind === 'move') gp.pose = { ...c.destination };
       else if (c.kind === 'select') {
-        gp.target = c.gid; gp.targetCapabilities = {60:4,61:1,62:9,63:0x20000080}[c.gid];
-        if (c.gid === 63) gp.npcConversation = { gid: 63, phase: 'menu' };
+        // Issue #114: the statue no longer carries the reverse bit 0x20000000.
+        gp.target = c.gid; gp.targetCapabilities = {60:4,61:1,62:9,63:0xc0}[c.gid];
       } else if (c.kind === 'storage-open') gp.storage = { npc: c.gid, phase: 'open', capacity: 30, items: [] };
       else if (c.kind === 'cos-transfer') {
         const i = f.pet.inventory.find(i => i.slot === c.source);
@@ -6414,11 +6513,6 @@ test('town cycle recalls, confirms pet storage and purchases, repairs, reverses 
       } else if (c.kind === 'shop-buy') { buys.push(c.quantity); gp.inventory.find(i => i.refObjId === 15).quantity += c.quantity; }
       else if (c.kind === 'shop-repair') gp.inventory.find(i => i.slot === 6).durability = 10;
       else if (c.kind === 'npc-close') { gp.target = 0; gp.shop = null; gp.storage = null; }
-      else if (c.kind === 'npc-talk') gp.npcConversation = { gid: gp.target, phase: 'menu' };
-      else if (c.kind === 'travel-gate') {
-        assert.equal(c.gid, 63); assert.equal(c.type, 5); assert.equal(c.target, 2);
-        f.bus.emit('phase', 'entering-world'); f.bus.emit('reset'); gp.pose.x = 700;
-      }
     }
     f.advance(600);
     if (!f.Town.trip && phases.includes('reverse-wait')) break;
@@ -6426,8 +6520,9 @@ test('town cycle recalls, confirms pet storage and purchases, repairs, reverses 
   assert.equal(f.Town.trip, null, f.Town.message); assert.equal(f.Hunt.running, true, f.Town.message);
   assert.deepEqual(stored, [1000]); assert.deepEqual(sold, [1001, 1003]); assert.deepEqual(buys, [49]);
   assert.equal(f.pet.inventory.length, 2); assert.equal(gp.inventory.find(i => i.slot === 6).durability, 10);
-  assert.equal(commands.filter(c => c.kind === 'item-use').length, 1);
-  assert.equal(commands.filter(c => c.kind === 'travel-gate').length, 1);
+  assert.equal(commands.filter(c => c.kind === 'item-use').length, 2, 'the return scroll and the reverse scroll');
+  assert.equal(commands.some(c => c.kind === 'travel-gate' || c.kind === 'select' && c.gid === 63), false, 'the statue is not used');
+  assert.equal(phases.some(p => /gate/.test(p)), false);
   assert.match(f.Town.message, /complete/);
 });
 test('without a reverse scroll the town cycle still runs, skips the statue and walks back to hunt', () => {
@@ -6446,7 +6541,7 @@ test('without a reverse scroll the town cycle still runs, skips the statue and w
         f.bus.emit('phase', 'entering-world'); f.bus.emit('reset');
         gp.pose.x = 100; f.Navigation.install(navProduct());
       } else if (c.kind === 'move') gp.pose = { ...c.destination };
-      else if (c.kind === 'select') { gp.target = c.gid; gp.targetCapabilities = {60:4,61:1,62:9,63:0x20000080}[c.gid]; }
+      else if (c.kind === 'select') { gp.target = c.gid; gp.targetCapabilities = {60:4,61:1,62:9,63:0xc0}[c.gid]; }
       else if (c.kind === 'storage-open') gp.storage = { npc: c.gid, phase: 'open', capacity: 30, items: [] };
       else if (c.kind === 'cos-transfer') {
         const i = f.pet.inventory.find(i => i.slot === c.source);
@@ -6500,7 +6595,7 @@ test('reverse chosen but none carried: the vendor refill is tried, else the trip
   gp.shop = { npc: 61, offers: [offer] }; f.Town.buy();
   assert.equal(f.commands.at(-1).kind, 'shop-buy'); assert.equal(f.commands.at(-1).slot, 4, 'a gold reverse offer is still used');
   gp.inventory.push({ slot: 14, refObjId: 201, typeFlags: 0x19ec, quantity: 2 });
-  assert.equal(f.Town.closeNext('close-smith'), 'walk-gate', 'with a bought reverse scroll the trip reverses');
+  assert.equal(f.Town.closeNext('close-smith'), 'reverse', 'with a bought reverse scroll the trip reverses');
   const g = townFixture(); g.World.gp.inventory = g.World.gp.inventory.filter(i => i.slot !== 14);
   g.Town.begin(); g.Town.enter('buy'); g.World.gp.inventory.find(i => i.refObjId === 15).quantity = 50; g.World.gp.target = 61;
   g.World.gp.shop = { npc: 61, offers: [] }; g.Town.buy();
@@ -6763,7 +6858,7 @@ test('best pills participate in low-stock, full-bag and revival town trips with 
 });
 
 test('town preflight stops before consuming scrolls when setup, scrolls or gold are missing', () => {
-  for (const change of [f => f.Town.cfg().gate = null, f => f.World.gp.inventory = f.World.gp.inventory.filter(i => i.slot !== 13),
+  for (const change of [f => f.Town.cfg().smith = null, f => f.World.gp.inventory = f.World.gp.inventory.filter(i => i.slot !== 13),
       f => f.World.gp.progression.gold = '0']) {
     const f = townFixture(); change(f); f.Town.tick();
     assert.equal(f.Hunt.running, false); assert.equal(f.Town.trip, null);
@@ -8660,7 +8755,7 @@ test('with bag selling on, a full bag sells at the repair merchant before potion
   assert.equal(f.World.freeBagSlots(), 0);
   f.Town.begin(); f.Town.arrived();
   assert.equal(f.Town.trip.phase, 'walk-smith');
-  for (const [from, to] of [['close-storage', 'walk-smith'], ['close-smith', 'walk-vendor'], ['close-vendor', 'walk-gate']]) assert.equal(f.Town.closeNext(from), to);
+  for (const [from, to] of [['close-storage', 'walk-smith'], ['close-smith', 'walk-vendor'], ['close-vendor', 'reverse']]) assert.equal(f.Town.closeNext(from), to);
   const off = townFixture(); off.Town.cfg().sellBag = false;
   off.Town.begin(); assert.equal(off.Town.closeNext('close-storage'), 'walk-vendor'); assert.equal(off.Town.closeNext('close-vendor'), 'walk-smith');
   assert.equal(off.Town.trip.sellFirst, false);
@@ -8696,8 +8791,8 @@ test('with bag selling on and a full bag, the trip sells before the warehouse so
   assert.equal(f.World.freeBagSlots(), 0); assert.ok(f.pet.inventory.some(i => f.Town.eligible(i)), 'the pet holds warehouse loot');
   f.Town.begin(); f.Town.arrived();
   assert.equal(f.Town.trip.phase, 'walk-smith');
-  assert.deepEqual([...f.Town.trip.order], ['smith', 'storage', 'vendor', 'gate']);
-  for (const [from, to] of [['close-smith', 'walk-storage'], ['close-storage', 'walk-vendor'], ['close-vendor', 'walk-gate']]) assert.equal(f.Town.closeNext(from), to);
+  assert.deepEqual([...f.Town.trip.order], ['smith', 'storage', 'vendor']);
+  for (const [from, to] of [['close-smith', 'walk-storage'], ['close-storage', 'walk-vendor'], ['close-vendor', 'reverse']]) assert.equal(f.Town.closeNext(from), to);
   // With room in the bag the warehouse still comes first.
   const g = townFixture(); g.Town.cfg().sellBag = true; g.Town.cfg().petFull = false; g.Town.begin(); g.Town.arrived();
   assert.equal(g.Town.trip.phase, 'walk-storage'); assert.equal(g.Town.closeNext('close-storage'), 'walk-smith'); assert.equal(g.Town.closeNext('close-smith'), 'walk-vendor');
@@ -8952,8 +9047,23 @@ test('town repairs require restored durability and reverse return requires all f
   f.Town.repair(); f.advance(1000); f.Town.repair(); assert.equal(f.Town.trip.phase, 'repair');
   assert.equal(f.commands.filter(c => c.kind === 'shop-repair').length, 1);
   f.advance(15000); f.Town.repair(); assert.equal(f.Town.trip, null);
-  const g = townFixture(); g.Town.begin(); g.Town.enter('reverse'); g.World.gp.target = 63; g.World.gp.targetCapabilities = 0x20000000;
-  g.Town.tick(); assert.equal(g.commands.some(c => c.kind === 'travel-gate'), false); assert.equal(g.Hunt.running, false);
+  const g = townFixture(); g.Town.begin(); g.Town.enter('reverse');
+  g.Town.tick(); assert.equal(g.commands.some(c => c.kind === 'item-use'), false); assert.equal(g.Hunt.running, false);
+});
+test('town repairs only count what the smith will repair, at the server maximum', () => {
+  const f = townFixture(), gp = f.World.gp, weapon = gp.inventory.find(i => i.slot === 6);
+  const refs = [{ paramId: 65, optionName: 'MATTR_NOT_REPARABLE' }, { paramId: 234, optionName: 'MATTR_REPAIR' }, { paramId: 80, optionName: 'MATTR_DUR' }];
+  const opt = (id, amount) => String(BigInt(amount) << 32n | BigInt(id));
+  weapon.durability = 10;
+  const nrep = { slot: 2, refObjId: 902, typeFlags: 44 | (1 << 7), durability: 3, variance: '0', magic: [opt(65, 400)], magicReferences: refs, tooltip: weapon.tooltip };
+  const lastRepair = { ...nrep, slot: 3, magic: [opt(234, 1)] }, accessory = { ...nrep, slot: 9, typeFlags: 44 | (5 << 7), magic: [] };
+  gp.inventory.push(nrep, lastRepair, accessory);
+  assert.equal(f.Town.damaged().length, 0, 'not repairable, one repair left and an accessory are all skipped by the smith');
+  assert.equal(f.Town.wear().pct, 100, 'so their wear never starts a trip: only the full weapon counts');
+  lastRepair.magic = [opt(234, 3)]; assert.equal(f.Town.damaged().map(d => d.slot).join(), '3', 'with repairs left it is repaired');
+  // base 50, +58%: the server computes trunc(0.58 * 50) = 28, exact integers 29.
+  const worn = { slot: 4, refObjId: 903, typeFlags: 44 | (1 << 7), durability: 78, variance: '0', magic: [opt(80, 58)], magicReferences: refs, tooltip: { fields: { canRepair: 1, varianceIntMin1c0: 50, varianceIntMax1c4: 50 } } };
+  assert.equal(f.Town.maximum(worn), 78, 'the maximum the server restores');
 });
 test('town service keeps emergency potions active and prevents scroll actions in the same tick', () => {
   const f = townFixture(); f.Town.begin(); f.World.gp.inventory.push({ slot: 20, refObjId: 101, typeFlags: 2284, quantity: 5 });
@@ -9021,46 +9131,39 @@ test('reserved town departure times out instead of returning to combat or repeat
 });
 test('town readiness explains disabled automation and missing prerequisites before the pet fills', () => {
   const f = townFixture(); f.Town.cfg().enabled = false; assert.match(f.Town.status(), /chime is an alert/);
-  f.Town.cfg().enabled = true; f.Town.cfg().gate = null; assert.match(f.Town.status(), /not ready:.*world statue/);
-  f.Town.cfg().gate = { regionId: 1, x: 100, y: 0, z: 100 }; assert.match(f.Town.status(), /ready:/);
+  f.Town.cfg().enabled = true; const smith = f.Town.cfg().smith; f.Town.cfg().smith = null; assert.match(f.Town.status(), /not ready:.*repair merchant/);
+  f.Town.cfg().smith = smith; f.Town.cfg().gate = null; assert.match(f.Town.status(), /ready:/, 'no world statue is needed (issue #114)');
 });
-test('town recognizes the repair service bit and the Hotan teleport statue entity', () => {
+test('town recognizes the repair service bit', () => {
   const f = townFixture(), gp = f.World.gp; f.Hunt.stop(); f.UI.draw = () => {}; gp.pose.x = 200;
   gp.target = 62; gp.targetCapabilities = 9; f.Town.cfg().smith = null;
   f.Town.save('smith'); assert.ok(f.Town.cfg().smith, 'Shop + repair merchant must be accepted');
-  const statue = f.World.ents.get(63); statue.kind = 'teleport'; gp.target = 63; gp.targetCapabilities = 0x20000080; f.Town.cfg().gate = null;
-  f.Town.save('gate'); assert.ok(f.Town.cfg().gate, 'World statue must be accepted');
-  assert.equal(f.Town.npc('gate').gid, 63);
   f.Hunt.start(); f.Town.begin(); f.Town.enter('open-smith'); gp.target = 62; gp.targetCapabilities = 9;
   f.Town.tick(); assert.equal(f.commands.at(-1).kind, 'shop-open');
   gp.shop = { npc: 62 }; gp.shopCompletionRevision++; f.Town.tick(); assert.equal(f.Town.trip.phase, 'sell');
-  f.Town.enter('open-gate'); gp.target = 63; gp.targetCapabilities = 0x20000080; gp.npcConversation = { gid: 63, phase: 'closed' };
-  f.Town.tick(); assert.equal(f.Town.trip.phase, 'open-gate');
-  gp.npcConversation = { gid: 63, phase: 'menu' };
-  f.Town.tick(); assert.equal(f.Town.trip.phase, 'reverse');
-  assert.equal(f.commands.some(c => c.kind === 'npc-talk'), false, 'Statue menu comes from selection, not Talk');
 });
 test('town rejects special-trade-only merchants as smiths and names only missing services', () => {
   const f = townFixture(), gp = f.World.gp; f.Hunt.stop(); f.UI.draw = () => {}; gp.pose.x = 200;
   gp.target = 62; gp.targetCapabilities = 0x801; f.Town.cfg().smith = null; f.Town.cfg().gate = null;
   f.Town.save('smith'); assert.equal(f.Town.cfg().smith, null);
-  assert.equal(f.Town.validate(), 'Save missing town services: repair merchant, world statue / teleport.');
+  assert.equal(f.Town.validate(), 'Save missing town services: repair merchant.');
 });
 test('a town trip walks only to the services that have something to do', () => {
   const f = townFixture(), gp = f.World.gp;
   f.Town.begin(); f.Town.arrived();
-  assert.deepEqual([...f.Town.trip.order], ['storage', 'vendor', 'smith', 'gate'], 'loot to store, potions to buy, a worn weapon to mend');
+  assert.deepEqual([...f.Town.trip.order], ['storage', 'vendor', 'smith'], 'loot to store, potions to buy, a worn weapon to mend');
   f.Town.trip = null;
   f.pet.inventory = [];
   gp.inventory.find(i => i.slot === 15).quantity = 60;
   gp.inventory.find(i => i.slot === 6).durability = 10;
   f.Town.begin(); f.Town.arrived();
-  assert.deepEqual([...f.Town.trip.order], ['gate'], 'nothing to store, buy or mend: straight to the way back');
+  assert.deepEqual([...f.Town.trip.order], [], 'nothing to store, buy or mend');
+  assert.equal(f.Town.trip.phase, 'reverse', 'straight to the way back');
   assert.ok(f.Town.needs('vendor') === false && f.Town.needs('smith') === false && f.Town.needs('storage') === false);
   f.Town.trip = null;
   gp.inventory.find(i => i.slot === 13).quantity = 1;
   f.Town.begin(); f.Town.arrived();
-  assert.deepEqual([...f.Town.trip.order], ['vendor', 'gate'], 'a return scroll to buy is work for the potion merchant');
+  assert.deepEqual([...f.Town.trip.order], ['vendor'], 'a return scroll to buy is work for the potion merchant');
 });
 function stockFixture(storage, patch = () => {}) {
   const f = townFixture(storage), gp = f.World.gp;
@@ -9088,7 +9191,7 @@ test('town: the potion merchant is visited once to learn the potion size it sell
   assert.equal(skipLines(first).length, 0);
   const second = stockFixture(storage);
   second.Town.begin(); second.Town.arrived();
-  assert.deepEqual([...second.Town.trip.order], ['gate'], 'full supplies of the remembered size: straight to the way back');
+  assert.deepEqual([...second.Town.trip.order], [], 'full supplies of the remembered size: straight to the way back');
   assert.equal(second.Town.needs('vendor'), false);
   assert.equal(skipLines(second).length, 1, 'the skip line names the potion merchant');
   assert.equal(second.Town.reason(), '');
@@ -9098,7 +9201,7 @@ test('town: low potions of the remembered size still send the trip to the potion
   visitMerchant(stockFixture(storage), smallMerchant());
   const low = stockFixture(storage, f => { f.World.gp.inventory.find(i => i.refObjId === 102).quantity = 4; });
   low.Town.begin(); low.Town.arrived();
-  assert.deepEqual([...low.Town.trip.order], ['vendor', 'gate']);
+  assert.deepEqual([...low.Town.trip.order], ['vendor']);
   assert.equal(low.Town.reason(), 'potions running low');
   assert.equal(skipLines(low).length, 0);
 });
@@ -9107,7 +9210,7 @@ test('town: fewer than two return scrolls still send the trip to the remembered 
   visitMerchant(stockFixture(storage), smallMerchant());
   const scrolls = stockFixture(storage, f => { f.World.gp.inventory.find(i => i.slot === 13).quantity = 1; });
   scrolls.Town.begin(); scrolls.Town.arrived();
-  assert.deepEqual([...scrolls.Town.trip.order], ['vendor', 'gate']);
+  assert.deepEqual([...scrolls.Town.trip.order], ['vendor']);
 });
 test('town: a supply the merchant does not sell is found on the first trip and left out after a reload', () => {
   const storage = new Map();
@@ -9122,7 +9225,7 @@ test('town: a supply the merchant does not sell is found on the first trip and l
   assert.equal(second.Town.supplies().some(s => s.kind === 'hgp'), false, 'the unsold supply leaves the supplies');
   assert.equal(second.Town.reason(), '', 'and does not trigger a trip');
   second.Town.begin(); second.Town.arrived();
-  assert.deepEqual([...second.Town.trip.order], ['gate']);
+  assert.deepEqual([...second.Town.trip.order], []);
   assert.equal(skipLines(second).length, 1);
   assert.equal(second.Restock.unbuyable.has(3001), false, 'the restock memory of the other route is left alone');
 });
@@ -9135,7 +9238,7 @@ test('town: another potion merchant starts with nothing remembered', () => {
   assert.equal(other.Town.tier.mp, undefined);
   const back = stockFixture(storage);
   back.Town.begin(); back.Town.arrived();
-  assert.deepEqual([...back.Town.trip.order], ['gate'], 'the first merchant is still remembered');
+  assert.deepEqual([...back.Town.trip.order], [], 'the first merchant is still remembered');
 });
 test('town: saving the potion merchant again forgets what it sold', () => {
   const storage = new Map();
@@ -9156,7 +9259,7 @@ test('town: a remembered size the merchant stops selling is learned again', () =
   assert.equal(f.Town.tier.mp, 103);
   const g = stockFixture(storage, h => { h.World.gp.inventory = h.World.gp.inventory.filter(i => i.refObjId !== 102).concat([{ slot: 15, refObjId: 103, typeFlags: 4332, quantity: 50 }]); });
   g.Town.begin(); g.Town.arrived();
-  assert.deepEqual([...g.Town.trip.order], ['gate']);
+  assert.deepEqual([...g.Town.trip.order], []);
 });
 test('town: what the merchant sells never reaches a share code or a backup', async () => {
   const storage = new Map();
@@ -9253,12 +9356,12 @@ test('town revival overrides stop default and preserves reverse intent through b
   assert.equal(f.Hunt.deathAt, 0); assert.equal(f.WalkBack.active, null);
   assert.equal(f.commands.some(c => c.kind === 'item-use'), false);
   f.pet.inventory = [];
-  f.Town.enter('reverse'); f.World.gp.target = 63; f.World.gp.targetCapabilities = 0x20000000;
+  f.Town.enter('reverse');
   f.World.gp.inventory.find(i => i.refObjId === 15).quantity = 50;
   f.World.gp.inventory.find(i => i.slot === 6).durability = 10;
   f.advance(1000); f.Controller.tick();
-  const reverse = f.commands.find(c => c.kind === 'travel-gate');
-  assert.equal(reverse.type, 5); assert.equal(reverse.target, 3);
+  const reverse = f.commands.find(c => c.kind === 'item-use');
+  assert.equal(reverse.slot, 14); assert.equal(reverse.reverseChoice, 3);
   f.bus.emit('phase', 'entering-world'); f.bus.emit('reset'); f.World.gp.pose.x = 700;
   f.advance(1000); f.Controller.tick();
   assert.equal(f.Town.trip, null); assert.equal(f.Hunt.running, true);
@@ -9439,18 +9542,35 @@ test('unaccepted scroll retries are bounded and retain rejection diagnostics', (
   assert.ok(f.Town.history.some(row => row.error === 'Inventory rejected: 93'));
 });
 
+test('the reverse scroll stands a sitting character up first and is refused while mounted', () => {
+  const ready = () => {
+    const f = townFixture(); f.Town.begin(); f.Town.enter('reverse');
+    f.World.gp.inventory.find(i => i.refObjId === 15).quantity = 50; f.World.gp.inventory.find(i => i.slot === 6).durability = 10;
+    return f;
+  };
+  const f = ready(); let sitting = true; f.World.isSitting = () => sitting;
+  f.Town.tick(); assert.equal(f.commands.some(c => c.kind === 'item-use'), false);
+  assert.deepEqual({ ...f.commands.at(-1) }, { kind: 'action-command', id: 1000 });
+  sitting = false; f.advance(1000); f.Town.tick();
+  assert.deepEqual({ ...f.commands.at(-1) }, { kind: 'item-use', slot: 14, reverseChoice: 2 });
+  const g = ready(); g.World.local().mountedOn = 5; g.Town.tick();
+  assert.equal(g.commands.some(c => c.kind === 'item-use'), false); assert.match(g.Town.message, /Dismount/);
+  const h = ready();
+  assert.equal(h.Cmd.itemUseReverse(14, 7), false, 'only the two native points');
+  assert.equal(h.Cmd.itemUseReverse(13, 2), false, 'only a reverse scroll');
+});
 test('reverse return also retries unaccepted requests without duplicating accepted scrolls', () => {
   const f = townFixture(); f.Town.begin(); f.Town.enter('reverse');
-  const gp = f.World.gp; gp.target = 63; gp.targetCapabilities = 0x20000000;
+  const gp = f.World.gp;
   gp.inventory.find(i => i.refObjId === 15).quantity = 50;
   gp.inventory.find(i => i.slot === 6).durability = 10;
   f.Town.tick(); assert.equal(f.Town.trip.phase, 'reverse-wait');
   f.World.applyGameplay({ ...gp }); f.advance(6000); f.Town.tick();
   f.advance(100); f.Town.tick();
-  assert.equal(f.commands.filter(c => c.kind === 'travel-gate').length, 2);
+  assert.equal(f.commands.filter(c => c.reverseChoice === 2).length, 2);
   f.World.applyGameplay({ ...f.World.gp, returnScroll: { durationMs: 30000 } });
   f.advance(6000); f.Town.tick();
-  assert.equal(f.commands.filter(c => c.kind === 'travel-gate').length, 2);
+  assert.equal(f.commands.filter(c => c.reverseChoice === 2).length, 2);
 });
 
 test('F8 cancels an unaccepted scroll retry and status names gating states', () => {
@@ -11137,7 +11257,7 @@ test('buff gear carries on when the game refuses a picked weapon, and restores g
   f.Settings.profile.macro.buffs=[f.Settings.profile.macro.buffs[0]];
   f.BuffGear.tick(); f.BuffGear.tick();
   assert.ok(f.BuffGear.run.pending);
-  for(let n=0;n<20&&f.BuffGear.run?.pending;n++){f.advance(300);f.BuffGear.tick();}
+  for(let n=0;n<40&&!f.BuffGear.bad.size;n++){f.advance(300);f.BuffGear.tick();}
   assert.equal(f.BuffGear.run?.pending??null,null,'a refused move is dropped without waiting fifteen seconds');
   assert.equal(f.BuffGear.recovery,null); assert.equal(f.Hunt.running,true,'hunting is not stopped');
   assert.equal(f.BuffGear.bad.size,1);
@@ -11171,7 +11291,7 @@ test('a primary weapon the game refuses is left alone without stopping hunting',
   f.ItemRules.setGear('primaryWeapon', harp);
   f.BuffGear.tick(); f.BuffGear.tick();
   assert.equal(f.BuffGear.run.pending.source, 15, 'the primary is sent to the weapon slot');
-  for (let n = 0; n < 20 && f.BuffGear.run; n++) { f.advance(300); f.BuffGear.tick(); }
+  for (let n = 0; n < 60 && f.BuffGear.run; n++) { f.advance(300); f.BuffGear.tick(); }
   assert.equal(f.BuffGear.run, null); assert.equal(f.Hunt.running, true, 'hunting goes on');
   assert.match(f.BuffGear.message, /did not equip .*tried again in 30 s/, 'refused once: it waits and tries again');
   assert.equal(f.BuffGear.bad.has(harp), false); const sent = f.commands.length;
@@ -11445,6 +11565,155 @@ test('every start path wears the combat gear first: Start, auto-start, a reconne
   assert.ok(!v.notices.some(n => /Restore or review combat gear before travelling/.test(n)), v.notices.join(' | '));
   assert.ok(v.WalkBack.active || v.Hunt.running, 'the revival walks back to the hunting spot');
 });
+// The game's own equip rules (server equipment_pair.go, itemmove.go): a two-handed weapon (daggers too) sends the shield
+// to the bag and a shield sends a two-handed weapon there, a worn item taken off goes to the first free bag slot, and
+// while a skill cast runs no weapon or shield goes on. Daggers worn, a cleric rod and a shield in the bag.
+function thiefFixture() {
+  const f = buffGearFixture(), gp = f.World.gp, at = s => gp.inventory.find(i => i.slot === s);
+  const item = (slot, ref, sub, family = 6) => ({ slot, refObjId: ref, typeFlags: (sub << 11) | (family << 7) | 44, plus: 0, variance: '1', durability: 100 });
+  gp.inventory = [item(6, 130, 13), item(13, 200, 15), item(14, 201, 1, 4)];
+  const key = ref => f.BuffGear.key(gp.inventory.find(i => i.refObjId === ref));
+  f.World.charName = 'Thief';
+  f.Settings.profile.macro.buffSets = [{ id: 1, name: 'Cleric', weapon: key(200), shield: key(201) }];
+  f.Settings.profile.macro.buffs = [{ id: 20, group: 20, gearSet: 1, enabled: true, mode: 'hunt' }];
+  const twoHanded = i => !!i && (i.typeFlags >>> 7 & 15) === 6 && ![2, 3, 7, 10, 15].includes(i.typeFlags >>> 11 & 31);
+  const free = () => { for (let n = 13; n < 30; n++) if (!at(n)) return n; return -1; };
+  f.locked = false; f.answered = 0;
+  f.server = () => { // answer every move sent since the last call
+    const moves = f.commands.filter(c => c.kind === 'inventory-move');
+    for (; f.answered < moves.length; f.answered++) {
+      let { source, destination } = moves[f.answered];
+      const from = at(source), shield = from && (from.typeFlags >>> 7 & 15) === 4;
+      if (!from || f.locked && (destination === 6 || destination === 7 && shield)) { if (from) f.bus.emit('game-error', 'Inventory rejected: 2'); continue; }
+      if (source < 13 && destination >= 13) destination = free();
+      const to = at(destination);
+      from.slot = destination; if (to) to.slot = source;
+      if (destination === 7 && twoHanded(at(6))) at(6).slot = free();
+      else if (destination === 6 && at(7) && twoHanded(at(6))) at(7).slot = free();
+    }
+  };
+  f.go = (max, until) => {
+    for (let n = 0; n < max; n++) {
+      f.BuffGear.resume(); f.BuffGear.tick(); f.server();
+      if (f.BuffGear.run?.cast) f.confirmBuff(f.BuffGear.run.cast.id);
+      f.advance(300);
+      if (until()) return true;
+    }
+    return false;
+  };
+  f.ref = s => at(s)?.refObjId; f.key = key;
+  f.rodOn = () => assert.ok(f.go(40, () => f.ref(6) === 200 && f.ref(7) === 201), 'the rod and shield go on for the buff');
+  f.daggersBack = (max, why) => { f.go(max, () => f.ref(6) === 130 && !f.BuffGear.run); assert.deepEqual([f.ref(6), f.ref(7)], [130, undefined], why); };
+  return f;
+}
+test('daggers come back after a rod and shield buff, with and without a primary weapon and a chosen shield', () => {
+  for (const chosen of [false, true]) {
+    const f = thiefFixture();
+    if (chosen) { f.ItemRules.setGear('primaryWeapon', f.key(130)); f.ItemRules.setGear('secondaryWeapon', f.key(200)); f.ItemRules.setGear('shield', f.key(201)); f.Settings.profile.macro.buffs[0].gearSet = 'secondary'; }
+    f.rodOn(); f.daggersBack(60, 'chosen: ' + chosen);
+    assert.equal(f.Hunt.running, true); assert.equal(f.BuffGear.recovery, null);
+    const n = f.commands.length; f.go(20, () => false); assert.equal(f.commands.length, n, 'settled: the shield is not put on with the daggers');
+  }
+});
+test('a swap back refused while the last cast still runs is tried again and never bans the daggers', () => {
+  for (const primary of [false, true]) {
+    const f = thiefFixture();
+    if (primary) f.ItemRules.setGear('primaryWeapon', f.key(130));
+    f.rodOn(); f.go(10, () => f.BuffGear.run?.cast); f.locked = true;
+    f.go(20, () => false); f.locked = false;
+    f.daggersBack(40, 'back once the cast is over');
+    assert.equal(f.BuffGear.bad.size, 0); assert.equal(f.Hunt.running, true);
+  }
+});
+test('gear restored after a death in a swap survives a refusal instead of keeping the rod for good', () => {
+  const f = thiefFixture();
+  f.ItemRules.setGear('primaryWeapon', f.key(130)); f.rodOn();
+  f.World.isDead = () => true; f.BuffGear.tick(); f.World.isDead = () => false;
+  assert.ok(f.BuffGear.recovery); f.locked = true;
+  f.go(60, () => false); // the game takes no weapon for a long while
+  assert.equal(f.Hunt.running, true, 'hunting goes on'); assert.equal(f.BuffGear.bad.size, 0, 'the primary is not given up');
+  f.locked = false; f.daggersBack(200, 'the daggers are back');
+});
+test('combat gear refused for a moment is tried again within half a minute when it was worn before', () => {
+  const f = thiefFixture();
+  f.Settings.profile.macro.buffs = []; f.ItemRules.setGear('primaryWeapon', f.key(130));
+  f.BuffGear.fits.add(f.key(130));
+  f.World.gp.inventory.find(i => i.refObjId === 130).slot = 20; f.World.gp.inventory.find(i => i.refObjId === 200).slot = 6; f.World.gp.inventory.find(i => i.refObjId === 201).slot = 7;
+  f.locked = true; f.go(40, () => false); assert.equal(f.BuffGear.bad.size, 0); assert.equal(f.Hunt.running, true);
+  f.locked = false; f.daggersBack(150, 'daggers, and the worn shield is not kept with them');
+});
+test('a reload, or a profile reset, in the middle of a swap does not make the rod the combat weapon', () => {
+  for (const mode of ['reload', 'reset']) {
+    const f = thiefFixture(); f.rodOn();
+    let g = f;
+    if (mode === 'reset') f.BuffGear.reset();
+    else {
+      g = thiefFixture();
+      for (const [k, v] of f.storage) g.storage.set(k, v);
+      g.World.gp.inventory.find(i => i.refObjId === 130).slot = f.World.gp.inventory.find(i => i.refObjId === 130).slot === 14 ? 14 : 20;
+      g.World.gp.inventory.find(i => i.refObjId === 200).slot = 6; g.World.gp.inventory.find(i => i.refObjId === 201).slot = 7;
+    }
+    g.Settings.profile.macro.buffs = [];
+    assert.equal(g.ItemRules.guarded(g.World.gp.inventory.find(i => i.refObjId === 130)), true, 'the daggers in the bag are kept from selling and storing');
+    g.daggersBack(60, mode); assert.equal(g.Hunt.running, true);
+    g.go(5, () => false); assert.equal(g.BuffGear.mark(), null, 'the note is gone once the gear is back');
+  }
+});
+test('weapons the player puts on after a lost swap are left alone', () => {
+  const f = thiefFixture(); f.rodOn(); f.BuffGear.reset(); f.Settings.profile.macro.buffs = [];
+  for (const observer of f.Hook.observers) observer({ kind: 'gameplay', command: { kind: 'inventory-move', source: 15, destination: 6 } });
+  const n = f.commands.length; assert.equal(f.BuffGear.mark(), null); f.go(10, () => false); assert.equal(f.commands.length, n);
+});
+test('a bag filled up during a swap waits for room instead of stopping the hunt', () => {
+  const f = thiefFixture(); f.rodOn(); f.go(10, () => f.BuffGear.run?.cast);
+  const filler = []; for (let n = 13; n < 30; n++) if (f.ref(n) === undefined) filler.push({ slot: n, refObjId: 900 + n, typeFlags: 0 });
+  f.World.gp.inventory.push(...filler);
+  f.go(20, () => false); assert.equal(f.Hunt.running, true); assert.equal(f.BuffGear.autoRestore, true); assert.equal(f.ref(6), 200);
+  f.World.gp.inventory = f.World.gp.inventory.filter(i => i.refObjId < 900);
+  f.daggersBack(150, 'back once there is room');
+});
+test('an off-hand item that lands in another bag slot than asked still counts as taken off', () => {
+  const f = thiefFixture(); f.rodOn(); f.go(40, () => f.BuffGear.run?.pending?.source === 7);
+  // rewind is not needed: the game may place it anywhere, so move it once more before the bot looks
+  const shield = f.World.gp.inventory.find(i => i.refObjId === 201); shield.slot = 25;
+  f.daggersBack(40, 'the swap back goes on'); assert.equal(f.Hunt.running, true);
+});
+test('a lost connection in a swap restores the gear by itself and does not block hunting', () => {
+  const f = thiefFixture(); f.rodOn();
+  f.BuffGear.interrupt('Connection failed during buff swaps.');
+  assert.equal(f.BuffGear.autoRestore, true); assert.equal(f.BuffGear.recovery.weapon, f.key(130));
+  f.Hunt.running = false; f.Hunt.start(); assert.equal(f.Hunt.running, true);
+  f.daggersBack(60, 'reconnected');
+});
+test('after a lost connection hunting can start while the gear is being put back', () => {
+  const f = thiefFixture(); f.rodOn(); f.BuffGear.interrupt('Connection failed during buff swaps.'); f.Hunt.running = false;
+  f.advance(1000); f.BuffGear.resume(); assert.ok(f.BuffGear.run?.restoring);
+  f.Hunt.start(); assert.equal(f.Hunt.running, true, 'Reconnect starts hunting at any moment'); f.daggersBack(60, 'gear back');
+});
+test('a click, a moved bag item or an open shop during a swap never asks for a gear check', () => {
+  for (const mode of ['click', 'bag', 'shop']) {
+    const f = thiefFixture(), shop = f.Restock.activeShop; f.rodOn(); f.go(10, () => f.BuffGear.run?.cast); f.go(10, () => !f.BuffGear.run?.cast);
+    if (mode === 'click') f.Manual.lastAt = f.World.simNow();
+    if (mode === 'bag') for (const o of f.Hook.observers) o({ kind: 'gameplay', command: { kind: 'inventory-move', source: 20, destination: 21 } });
+    if (mode === 'shop') f.Restock.activeShop = () => true;
+    f.BuffGear.tick(); assert.equal(f.BuffGear.run, null, mode); assert.equal(f.Hunt.running, true, mode); assert.equal(f.BuffGear.autoRestore, true, mode);
+    assert.doesNotMatch(f.Diagnostics.main(), /manual equipment review/);
+    f.Restock.activeShop = shop; f.advance(f.Hunt.cfg().manualPauseS * 1000 + 1000); f.daggersBack(60, mode);
+  }
+});
+test('combat gear whose arrows ran out is put back without them', () => {
+  const f = thiefFixture(), gp = f.World.gp;
+  gp.inventory.push({ slot: 7, refObjId: 62, typeFlags: 108 | (4 << 7) | (1 << 11), quantity: 5 }); gp.inventory.find(i => i.slot === 6).typeFlags = (6 << 11) | (6 << 7) | 44;
+  f.rodOn(); gp.inventory = gp.inventory.filter(i => i.refObjId !== 62);
+  f.daggersBack(60, 'the bow is back'); assert.equal(f.Hunt.running, true);
+});
+test('a buff weapon that disappears during a swap goes back to the combat gear', () => {
+  const f = thiefFixture(), gp = f.World.gp; f.BuffGear.tick();
+  gp.inventory = gp.inventory.filter(i => i.refObjId !== 200); f.daggersBack(60, 'daggers stay'); assert.equal(f.Hunt.running, true); assert.equal(f.BuffGear.recovery, null);
+});
+test('a level up clears what the game refused to equip', () => {
+  const f = thiefFixture(); f.BuffGear.bad.add('x'); f.bus.emit('levelup'); assert.equal(f.BuffGear.bad.size, 0);
+});
 test('a share keeps buffs assigned to the primary or secondary weapon or the shield', () => {
   const f = shareFixture(); f.Settings.profile.macro.buffs = [{ id: 20, group: 20, gearSet: 'secondary', enabled: true }];
   assert.equal(JSON.parse(f.ProfileShare.text(true)).profile.macro.buffs[0].gearSet, 'secondary');
@@ -11457,7 +11726,7 @@ test('buff gear failure names the move that was not confirmed',()=>{
 });
 test('buff gear waits for actual inventory confirmation and never casts with stale equipment',()=>{
   const f=buffGearFixture(); f.BuffGear.tick(); f.BuffGear.tick();
-  const count=f.commands.length; assert.ok(f.BuffGear.run.pending);
+  const count=f.commands.length; assert.ok(f.BuffGear.run.pending); f.World.gp.inventoryPending=true;
   for(let n=0;n<20;n++){f.advance(300);f.BuffGear.tick();}
   assert.equal(f.commands.length,count); assert.equal(f.commands.some(c=>c.kind==='skill'),false);
   f.confirmMove(); f.World.gp.inventoryPending=true;
@@ -11465,12 +11734,13 @@ test('buff gear waits for actual inventory confirmation and never casts with sta
   f.World.gp.inventoryPending=false;f.drive();assert.equal(f.BuffGear.run,null);
 });
 
-test('buff gear unconfirmed move stops hunting and blocks restart without repeating it',()=>{
+test('buff gear unconfirmed move is not repeated, keeps hunting and restores once the game answers again',()=>{
   const f=buffGearFixture();f.BuffGear.tick();f.BuffGear.tick();const count=f.commands.filter(c=>c.kind!=='move').length;
   f.advance(15001);f.BuffGear.tick();
-  assert.equal(f.Hunt.running,false);assert.ok(f.BuffGear.recovery);assert.equal(f.BuffGear.run,null);
-  f.BuffGear.tick();f.Hunt.start();assert.equal(f.Hunt.running,false);assert.equal(f.commands.filter(c=>c.kind!=='move').length,count);
+  assert.equal(f.Hunt.running,true);assert.ok(f.BuffGear.recovery);assert.equal(f.BuffGear.autoRestore,true);assert.equal(f.BuffGear.run,null);
   assert.match(f.BuffGear.message,/unconfirmed/);
+  f.World.gp.inventoryPending=true;f.advance(60000);f.BuffGear.resume();f.BuffGear.tick();assert.equal(f.commands.filter(c=>c.kind!=='move').length,count,'nothing is sent while the game has not answered');
+  f.World.gp.inventoryPending=false;f.BuffGear.resume();assert.ok(f.BuffGear.run?.restoring);f.drive();assert.equal(f.BuffGear.recovery,null);
 });
 
 test('buff gear Stop all settles an in-flight swap and restores without casting',()=>{
@@ -11500,9 +11770,10 @@ test('buff gear missing or ambiguous sets and full bags never move equipment',()
   }
 });
 
-test('buff gear manual movement stops swaps and requires explicit equipment review',()=>{
+test('buff gear manual movement stops the swap and the combat gear goes back on after the manual pause',()=>{
   const f=buffGearFixture();f.BuffGear.tick();f.BuffGear.tick();const count=f.commands.filter(c=>c.kind!=='move').length;
-  f.Manual.lastAt=100001;f.BuffGear.tick();assert.ok(f.BuffGear.recovery);assert.equal(f.Hunt.running,false);
+  f.confirmMove();f.advance(1000);f.Manual.lastAt=f.World.simNow();f.BuffGear.tick();assert.ok(f.BuffGear.recovery);assert.equal(f.Hunt.running,true);
+  f.BuffGear.resume();assert.equal(f.BuffGear.run,null,'not during the manual pause');
   assert.equal(f.commands.filter(c=>c.kind!=='move').length,count);
 });
 
@@ -11601,10 +11872,10 @@ test('buff gear explicit recovery restores home after a settled failed cycle',()
   assert.equal(JSON.stringify(f.BuffGear.setup()),home);assert.equal(f.BuffGear.recovery,null);assert.equal(f.Hunt.running,false);
 });
 
-test('buff gear reports restoration failure and does not resume combat',()=>{
+test('buff gear reports an unanswered restoration and tries it again by itself',()=>{
   const f=buffGearFixture();f.BuffGear.tick();f.BuffGear.tick();f.confirmMove();
   f.Settings.profile.macro.buffSwap=false;f.BuffGear.tick();f.World.gp.inventory=f.World.gp.inventory.filter(i=>i.refObjId!==101);
-  f.advance(15001);f.BuffGear.tick();assert.equal(f.Hunt.running,false);assert.ok(f.BuffGear.recovery);assert.match(f.BuffGear.message,/unconfirmed/);
+  f.advance(15001);f.BuffGear.tick();assert.equal(f.Hunt.running,true);assert.equal(f.BuffGear.autoRestore,true);assert.match(f.BuffGear.message,/unconfirmed/);
 });
 
 test('buff gear resets recovery on character or profile change without touching new gear',()=>{
@@ -13029,9 +13300,8 @@ test('zero-setup leveling walks back after town trips and deaths; with leveling 
   const f = townFixture(), c = f.Town.cfg();
   c.returnBy = 'reverse';
   f.Town.begin(true);
-  assert.ok([...f.Town.order(true)].includes('gate'), 'leveling off keeps the world statue stop');
   assert.equal(f.Town.reverses(), true);
-  assert.equal(f.Town.closeNext('close-smith'), 'walk-gate');
+  assert.equal(f.Town.closeNext('close-smith'), 'reverse');
   assert.equal(f.Town.trip.reverseChoice, 3, 'death location chosen');
   f.Town.fail('reset');
   f.Settings.profile.leveling.on = true;
@@ -13039,17 +13309,16 @@ test('zero-setup leveling walks back after town trips and deaths; with leveling 
   f.World.gp.inventory.find(i => i.refObjId === 15).quantity = 50; f.World.gp.inventory.find(i => i.slot === 6).durability = 10;
   f.Town.begin(true);
   assert.equal(f.Town.walks(), true); assert.equal(f.Town.reverses(), false);
-  assert.equal([...f.Town.order(true)].includes('gate'), false, 'no world statue stop');
   assert.equal(f.Town.closeNext('close-smith'), 'leave');
-  assert.equal(f.commands.some(cmd => cmd.kind === 'travel-gate'), false, 'no reverse command');
+  assert.equal(f.commands.some(cmd => cmd.reverseChoice !== undefined), false, 'no reverse command');
   f.Town.leave();
   assert.ok(f.WalkBack.active, 'the way back is a walk');
-  assert.equal(f.commands.some(cmd => cmd.kind === 'travel-gate'), false);
+  assert.equal(f.commands.some(cmd => cmd.reverseChoice !== undefined), false);
 });
-test('zero-setup leveling needs no saved world statue and never tops up reverse scrolls', () => {
+test('no saved world statue is needed, and zero-setup leveling never tops up reverse scrolls', () => {
   const f = townFixture(), c = f.Town.cfg(), gp = f.World.gp;
   c.returnBy = 'reverse'; c.gate = null;
-  assert.match(f.Town.validate(), /world statue/, 'leveling off still needs it');
+  assert.equal(f.Town.validate(), '', 'nor does a trip with leveling off (issue #114)');
   f.Settings.profile.leveling.on = true;
   assert.equal(f.Town.validate(), '');
   f.Town.begin(); f.Town.enter('buy'); gp.inventory.find(i => i.refObjId === 15).quantity = 50; gp.target = 61;
@@ -13243,8 +13512,10 @@ test('a gear move that waits behind another transaction lock for more than 15 s 
   const g = buffGearFixture(), gg = g.World.gp;
   g.BuffGear.tick(); g.BuffGear.tick(); g.Potion.lastUse = g.BuffGear.sentAt + 50; gg.inventoryPending = true;
   for (let n = 0; n < 160; n++) { g.advance(300); g.BuffGear.tick(); }
-  assert.equal(g.Hunt.running, false, 'a lock that never ends still stops in a clear failure');
+  assert.equal(g.Hunt.running, true, 'a lock that never ends no longer stops hunting');
   assert.match(g.BuffGear.message, /Equipment move unconfirmed .*inventory stayed busy with another action \(potion\) for 45 s/);
+  assert.equal(g.BuffGear.run, null); assert.ok(g.BuffGear.recovery && g.BuffGear.autoRestore, 'the combat gear goes back on once the game answers');
+  assert.ok(g.BuffGear.swapHold > g.World.simNow(), 'and no buff swap starts for a while');
 });
 function gearRestoreMove(f) {
   for (let n = 0; n < 100; n++) {
@@ -13263,7 +13534,7 @@ function refuseGearMove(f, ticks = 10) {
   f.bus.emit('game-error', 'Inventory rejected: 2'); gp.inventoryPending = false;
   for (let n = 0; n < ticks; n++) { f.advance(300); f.BuffGear.tick(); }
 }
-test('a refused move in the restore of a saved set is sent once more, then handled without stopping hunting', () => {
+test('a refused move in the restore of a saved set is sent up to three times, then tried again after 30 s without stopping hunting', () => {
   const f = buffGearFixture(), moves = () => f.commands.filter(c => c.kind === 'inventory-move');
   f.Settings.profile.macro.buffs = [f.Settings.profile.macro.buffs[0]];
   const p = gearRestoreMove(f), sent = moves().length;
@@ -13272,36 +13543,60 @@ test('a refused move in the restore of a saved set is sent once more, then handl
   assert.deepEqual([moves().at(-1).source, moves().at(-1).destination], [p.source, p.destination]);
   assert.ok(f.Log.lines.some(l => /did not take the move .*sending it once more/.test(l.text)));
   refuseGearMove(f);
-  assert.equal(moves().length, sent + 1, 'never a third time');
+  assert.equal(moves().length, sent + 2, 'and a third time: the game takes no weapon while a cast still runs');
+  refuseGearMove(f);
+  assert.equal(moves().length, sent + 2, 'never a fourth time');
   assert.equal(f.BuffGear.run, null); assert.equal(f.Hunt.running, true, 'hunting goes on with the worn weapon');
-  assert.match(f.BuffGear.message, /refused to move .* twice \(Inventory rejected: 2\); hunting goes on/);
+  assert.match(f.BuffGear.message, /refused to move .* 3 times \(Inventory rejected: 2\); hunting goes on/);
   assert.doesNotMatch(f.BuffGear.message, /unconfirmed/);
   assert.ok(f.BuffGear.recovery && f.BuffGear.autoRestore);
-  for (let n = 0; n < 100; n++) { f.advance(2000); f.BuffGear.resume(); f.BuffGear.tick(); }
-  assert.equal(moves().length, sent + 1, 'nothing is sent again for five minutes');
-  f.advance(120000); f.BuffGear.resume(); assert.ok(f.BuffGear.run?.restoring, 'then the combat gear is tried again');
+  for (let n = 0; n < 13; n++) { f.advance(2000); f.BuffGear.resume(); f.BuffGear.tick(); }
+  assert.equal(moves().length, sent + 2, 'nothing is sent again for 30 s');
+  f.advance(5000); f.BuffGear.resume(); assert.ok(f.BuffGear.run?.restoring, 'then the combat gear is tried again');
   f.drive(); assert.equal(f.BuffGear.recovery, null); assert.equal(f.Hunt.running, true);
   const g = buffGearFixture(); g.Settings.profile.macro.buffs = [g.Settings.profile.macro.buffs[0]];
   gearRestoreMove(g); g.World.gp.inventory = g.World.gp.inventory.filter(i => i.slot !== 6);
-  refuseGearMove(g); refuseGearMove(g);
-  assert.equal(g.Hunt.running, false, 'with no weapon worn hunting stops'); assert.match(g.BuffGear.message, /twice .*no weapon is worn/);
+  refuseGearMove(g); refuseGearMove(g); refuseGearMove(g);
+  assert.equal(g.Hunt.running, false, 'with no weapon worn hunting stops'); assert.match(g.BuffGear.message, /3 times .*no weapon is worn/);
 });
 test('a refused move while wearing a saved set skips its buffs for two minutes and restores the combat gear', () => {
   const f = buffGearFixture(), home = JSON.stringify(f.BuffGear.setup()), moves = () => f.commands.filter(c => c.kind === 'inventory-move').length;
   f.Settings.profile.macro.buffs = [f.Settings.profile.macro.buffs[0]];
   f.BuffGear.tick(); f.BuffGear.tick(); assert.ok(f.BuffGear.run.pending); const sent = moves();
   refuseGearMove(f); assert.equal(moves(), sent + 1);
+  refuseGearMove(f); assert.equal(moves(), sent + 2);
   refuseGearMove(f);
-  assert.equal(f.Hunt.running, true); assert.ok(f.Log.lines.some(l => /refused to move .* twice \(Inventory rejected: 2\); its buffs wait two minutes/.test(l.text)));
+  assert.equal(f.Hunt.running, true); assert.ok(f.Log.lines.some(l => /refused to move .* 3 times \(Inventory rejected: 2\); its buffs wait two minutes/.test(l.text)));
   f.drive(); assert.equal(JSON.stringify(f.BuffGear.setup()), home); assert.equal(f.BuffGear.recovery, null);
   assert.match(f.BuffGear.message, /its buffs wait two minutes\. Combat gear restored\./);
   assert.equal(f.BuffGear.tick(), false, 'the skipped buff does not start another change right away');
   assert.match(f.BuffGear.status(), /skipped because the game refused to wear its gear/);
 });
+test('a refused restore move with no answer from the game is tried again after 30 s instead of stopping hunting', () => {
+  const f = buffGearFixture(), moves = () => f.commands.filter(c => c.kind === 'inventory-move').length;
+  f.Settings.profile.macro.buffs = [f.Settings.profile.macro.buffs[0]];
+  gearRestoreMove(f); const sent = moves();
+  for (let n = 0; n < 12; n++) { f.advance(300); f.BuffGear.tick(); }
+  assert.equal(moves(), sent, 'nothing is resent without the game showing it handled the move');
+  assert.equal(f.BuffGear.run, null); assert.equal(f.Hunt.running, true);
+  assert.ok(f.BuffGear.recovery && f.BuffGear.autoRestore); assert.match(f.BuffGear.message, /would not move .*tried again in 30 s/);
+  f.advance(31000); f.BuffGear.resume(); assert.ok(f.BuffGear.run?.restoring, 'then the combat gear goes on again');
+  f.drive(); assert.equal(f.BuffGear.recovery, null); assert.equal(f.BuffGear.mark(), null);
+});
+test('a chosen weapon the character wore before is held 30 s after each refusal, never five minutes', () => {
+  const f = buffGearFixture(), worn = f.BuffGear.key(f.World.gp.inventory.find(i => i.slot === 6)), other = f.BuffGear.key(f.World.gp.inventory.find(i => i.slot === 15));
+  const hold = () => f.BuffGear.combatHold - f.World.simNow();
+  f.BuffGear.fits.add(worn);
+  f.BuffGear.refuseCombat(worn, 'the sword'); assert.equal(hold(), 30000);
+  f.BuffGear.refuseCombat(worn, 'the sword'); assert.equal(hold(), 30000, 'worn before: 30 s again');
+  f.BuffGear.refuseCombat(other, 'the harp'); assert.equal(hold(), 30000);
+  f.BuffGear.refuseCombat(other, 'the harp'); assert.equal(hold(), 300000, 'never worn: five minutes from the second refusal');
+});
 test('a gear move is never sent again when anything moved', () => {
   const f = buffGearFixture(), gp = f.World.gp, moves = () => f.commands.filter(c => c.kind === 'inventory-move').length;
-  f.Settings.profile.macro.buffs = [f.Settings.profile.macro.buffs[0]];
+  f.Settings.profile.macro.buffs = [f.Settings.profile.macro.buffs[1]];
   const p = gearRestoreMove(f), sent = moves();
+  assert.equal(p.destination, 6, 'the combat weapon goes back on');
   gp.inventoryPending = true; f.advance(100); f.BuffGear.tick(); f.bus.emit('game-error', 'Inventory rejected: 2');
   gp.inventory.find(i => i.slot === p.source).slot = 20; gp.inventoryPending = false;
   for (let n = 0; n < 40; n++) { f.advance(300); f.BuffGear.tick(); }

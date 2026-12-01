@@ -482,7 +482,7 @@ async function tickProof(browser, localPort) {
     await arrivalTolerance.fill('80'); await arrivalTolerance.dispatchEvent('change');
     assert.equal(await page.evaluate(() => SROLean.town.cfg().arrivalRadius), 800);
     await page.getByLabel('Town', { exact: true }).selectOption('CH');
-    assert.deepEqual(await page.evaluate(() => { const c = SROLean.town.cfg(); return [c.arrival.regionId, c.vendor.refObjId, c.gate.refObjId]; }), [25000, 2005, 2094]);
+    assert.deepEqual(await page.evaluate(() => { const c = SROLean.town.cfg(); return [c.arrival.regionId, c.vendor.refObjId, c.smith.refObjId, c.gate]; }), [25000, 2005, 2003, null]);
     assert.equal(await page.getByRole('button', { name: 'Set up this town', exact: true }).count(), 0);
     await page.getByRole('button', { name: 'Save arrival point', exact: true }).click();
     assert.equal(await page.evaluate(() => SROLean.town.cfg().arrival.x), 100);

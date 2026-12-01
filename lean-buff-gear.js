@@ -14,9 +14,11 @@ const BUFF_PAIR_WINDOW_MS = 60000;
 const BUFF_PAIR_MAX = 2;
 const BUFF_HOLD_MS = 2 * 60000;
 const BUFF_ORDER_WAIT_MS = 10000;
+const BUFF_MOVE_TRIES = 3;
 const BuffGear = {
   run: null, recovery: null, autoRestore: false, message: 'Buff weapon swapping off.', skipped: new Map(), waiting: '', started: false, bad: new Set(), combatHold: 0, restoreAt: 0, sentAt: -Infinity, wantAt: -Infinity,
   worldAt: -Infinity, strikes: new Map(), missingAt: null, pairs: [], looped: new Set(), combatAt: -Infinity, orderAt: null, explained: '',
+  fits: new Set(), swapHold: 0, markOf: null,
   cfg() { return Settings.profile.macro; },
   items() { return World.gp?.inventory || []; },
   at(slot) { return this.items().find(i => i.slot === slot) || null; },
@@ -38,7 +40,8 @@ const BuffGear = {
   kind(i) { return i ? i.typeFlags >>> 11 & 31 : 0; },
   KIND_NAMES: { 2: 'sword', 3: 'blade', 4: 'spear', 5: 'glaive', 6: 'bow', 7: 'sword', 8: 'two-handed sword', 9: 'axe', 10: 'dark staff', 11: 'staff', 12: 'crossbow', 13: 'dagger', 14: 'harp', 15: 'staff' },
   kindName(kinds) { return [...new Set(kinds.map(k => this.KIND_NAMES[k] || 'weapon type ' + k))].join(' or '); },
-  oneHanded(kind) { return [10, 15, 2, 3, 7, 13].includes(kind); },
+  ONE_HANDED: [10, 15, 2, 3, 7],
+  oneHanded(kind) { return this.ONE_HANDED.includes(kind); },
   // Weapon types the game says this skill needs (admit.weaponKinds: 255 = any, 1 = bare hands), or null when any weapon works.
   // Skills gated by required items (reqi) are judged by the server on those items instead, so they are left alone.
   need(id) {
@@ -108,7 +111,34 @@ const BuffGear = {
     return { id: 'gear:primary', name: 'your primary weapon', auto: true, primary: true, weapon: k, shield };
   },
   // What the character goes back to after buffs: the combat gear, or what is worn when no primary weapon is chosen.
-  home() { const combat = this.combat(); return combat && (!this.held() || this.matches(combat)) ? combat : this.setup(); },
+  markKey() { return 'buffGear:' + World.charName; },
+  mark() {
+    if (!World.charName) return null;
+    if (this.markOf?.name !== World.charName) {
+      const v = Store.get(this.markKey(), null);
+      this.markOf = { name: World.charName, value: v?.home?.weapon && Array.isArray(v.weapons) ? v : null };
+    }
+    return this.markOf.value;
+  },
+  setMark(value) {
+    if (!World.charName || !value && !this.mark()) return;
+    this.markOf = { name: World.charName, value };
+    if (value) Store.set(this.markKey(), value); else Store.remove(this.markKey());
+  },
+  marked(key) { const h = this.mark()?.home; return !!h && !!key && (h.weapon === key || h.shield === key); },
+  left() {
+    const m = this.mark();
+    if (!m || this.run) return null;
+    if (this.matches(m.home)) { this.setMark(null); return null; }
+    if (!m.weapons.includes(this.key(this.at(6))) || !this.weapon(this.findAny(m.home.weapon))) return null;
+    return { id: 'gear:left', name: 'your combat gear', auto: true, left: true, weapon: m.home.weapon, shield: this.findAny(m.home.shield) ? m.home.shield : null };
+  },
+  fit(key) { return this.fits.has(key) || this.marked(key); },
+  home() {
+    const combat = this.combat();
+    if (combat) return !this.held() || this.matches(combat) ? combat : this.setup();
+    return this.left() || this.setup();
+  },
   held() { return now() < this.combatHold && !(now() - this.combatAt >= BUFF_COMBAT_RETRY_MS && this.weaponRefused()); },
   weaponRefused() {
     const primary = this.findAny(ItemRules.cfg().gear?.primaryWeapon), worn = this.at(6);
@@ -120,14 +150,14 @@ const BuffGear = {
     return false;
   },
   chosenKey(key) { const g = ItemRules.cfg().gear || {}; return !!key && (key === g.primaryWeapon || key === g.shield); },
-  strike(key) {
+  strike(key, fit = false) {
     const n = (this.strikes.get(key) || 0) + 1;
-    this.strikes.set(key, n); this.combatAt = now(); this.combatHold = now() + (n > 1 ? BUFF_COMBAT_HOLD_MS : BUFF_COMBAT_RETRY_MS);
+    this.strikes.set(key, n); this.combatAt = now(); this.combatHold = now() + (n > 1 && !fit ? BUFF_COMBAT_HOLD_MS : BUFF_COMBAT_RETRY_MS);
     return n;
   },
   refuseCombat(key, what) {
-    const n = this.strike(key);
-    const text = n > 1 ? `The game would not equip ${what}; hunting goes on with what is worn, and it is tried again every five minutes.`
+    const fit = this.fit(key), n = this.strike(key, fit);
+    const text = n > 1 && !fit ? `The game would not equip ${what}; hunting goes on with what is worn, and it is tried again every five minutes.`
       : `The game did not equip ${what}; hunting goes on with what is worn, and it is tried again in ${BUFF_COMBAT_RETRY_MS / 1000} s.`;
     if (n <= 2) Log.warn(text);
     return text;
@@ -158,8 +188,12 @@ const BuffGear = {
     if (this.started) return;
     this.started = true;
     Hook.observers.push(command => {
-      if (command.kind === 'gameplay' && command.command?.kind === 'inventory-move' && this.run) this.fail('Manual equipment move interrupted buff swaps.');
+      if (command.kind !== 'gameplay' || command.command?.kind !== 'inventory-move') return;
+      const worn = [command.command.source, command.command.destination].some(slot => slot === 6 || slot === 7);
+      if (this.run) return worn ? this.fail('Manual equipment move interrupted buff swaps.') : this.interrupt('Manual item move interrupted buff swaps.');
+      if (!this.recovery && worn) this.setMark(null);
     });
+    bus.on('levelup', () => this.bad.clear());
     bus.on('game-error', text => {
       const p = this.run?.pending;
       if (p && /^Inventory (?:rejected: \d+|command unavailable)$/.test(String(text))) p.error = String(text);
@@ -187,14 +221,24 @@ const BuffGear = {
   reset() {
     this.run = this.recovery = null; this.skipped.clear(); this.bad.clear(); this.combatHold = 0; this.restoreAt = 0; this.combatAt = -Infinity;
     this.strikes.clear(); this.missingAt = null; this.pairs = []; this.looped.clear(); this.orderAt = null; this.explained = '';
+    this.fits.clear(); this.swapHold = 0; this.markOf = null;
     this.message = 'Buff gear reset. Check equipped weapons after reconnecting.';
   },
   // Dying or changing world mid-swap is not a failure: remember the combat gear and put it back on once alive again.
-  interrupt(text, soft = false) {
+  interrupt(text) {
     if (!this.run) return;
-    if (!soft) return this.fail(text);
     this.recovery = this.run.home; this.autoRestore = true; this.restoreAt = 0; this.run = null;
-    this.message = text + ' Combat gear is restored once the character is back.';
+    this.message = text + ' Combat gear goes back on by itself.';
+  },
+  later(text) {
+    this.recovery = this.run.home; this.autoRestore = true; this.restoreAt = now() + BUFF_COMBAT_RETRY_MS; this.combatAt = now(); this.run = null;
+    this.message = text + ' Combat gear is tried again in ' + BUFF_COMBAT_RETRY_MS / 1000 + ' s.';
+    Log.warn(this.message);
+  },
+  giveUpSwap(text) {
+    const r = this.run;
+    r.queue = []; r.pending = null; r.refused = text; this.swapHold = now() + BUFF_HOLD_MS;
+    this.message = text + ' Restoring combat gear.'; Log.warn(this.message);
   },
   fail(text) {
     this.autoRestore = false;
@@ -218,6 +262,7 @@ const BuffGear = {
     const gp = World.gp;
     const windowOpen = !!(gp?.returnScroll || gp?.storage || Restock.activeShop() || gp?.exchange?.open || gp?.exchange?.requesting || gp?.stall?.phase && gp.stall.phase !== 'none');
     if (this.run || !this.recovery || !World.inWorld() || World.isDead() || gp?.inventoryPending || World.isCasting()) return;
+    if (auto && now() - Manual.lastAt < Hunt.cfg().manualPauseS * 1000) return;
     // The automatic restore waits out travel and open game windows instead of saying so every tick; only a manual one explains itself.
     if (windowOpen || !auto && Hunt.running || Town.trip || WalkBack.active || Restock.trip || Alchemy.active()) {
       if (windowOpen && !auto) return UI.toast('Close the open trade, stall or shop before restoring gear.', 'warn');
@@ -227,6 +272,8 @@ const BuffGear = {
     this.run = this.create(this.recovery, []); this.run.restoring = true; this.recovery = null; this.autoRestore = false;
   },
   create(home, queue) {
+    for (const slot of [6, 7]) if (this.at(slot)) this.fits.add(this.key(this.at(slot)));
+    if (queue.length) this.setMark({ home: { weapon: home.weapon, shield: home.shield }, weapons: [...new Set(queue.map(q => q.set.weapon))].filter(k => k !== home.weapon) });
     return { home, worn: this.setup(), queue, restoring: false, pending: null, cast: null, effects: [],
       at: now(), manualAt: Manual.lastAt, character: World.charName, profile: Settings.profile, signature: this.signature() };
   },
@@ -264,7 +311,7 @@ const BuffGear = {
       // A shield only goes with a one-handed weapon: keep the worn one if it is, otherwise wear a one-handed bag weapon.
       const worn = this.at(6);
       kinds = kinds ? kinds.filter(k => this.oneHanded(k)) : [];
-      weapon = this.weapon(worn) && this.oneHanded(this.kind(worn)) && (!kinds.length || this.need(id)?.includes(this.kind(worn))) ? worn : this.pick(kinds.length ? kinds : [10, 15, 2, 3, 7, 13]);
+      weapon = this.weapon(worn) && this.oneHanded(this.kind(worn)) && (!kinds.length || this.need(id)?.includes(this.kind(worn))) ? worn : this.pick(kinds.length ? kinds : this.ONE_HANDED);
       if (!this.pickShield()) return `${World.skillName(id)} needs a shield, and none you can use is in your bag.`;
     } else weapon = this.pick(kinds);
     if (!weapon) return `${World.skillName(id)} needs a ${this.kindName(kinds)}, and none you can use is in your bag.`;
@@ -310,8 +357,8 @@ const BuffGear = {
   },
   begin() {
     if (!Hunt.running || this.blocked() || this.missing()) return false;
-    const queue = [], swap = this.cfg().buffSwap, auto = this.auto(), home = this.home(), buffs = this.cfg().buffs;
-    if (home.primary && !this.matches(home)) return this.wearCombat(home);
+    const queue = [], paused = now() < this.swapHold, swap = this.cfg().buffSwap && !paused, auto = this.auto() && !paused, home = this.home(), buffs = this.cfg().buffs;
+    if ((home.primary || home.left) && !this.matches(home)) return this.wearCombat(home);
     let note = '', held = '', first = -1;
     buffs.forEach((b, index) => {
       const owned = auto && !b.gearSet && this.owns(b), saved = swap && Number(b.gearSet), kind = swap && BUFF_GEAR_KINDS.includes(b.gearSet);
@@ -383,7 +430,7 @@ const BuffGear = {
   // While hunting with a primary weapon chosen, put the combat gear back on when something else is worn (after a
   // reconnect or a manual change): the primary weapon, and with a one-handed one the shield.
   wearCombat(home) {
-    if (!home.primary || this.matches(home) || this.held()) return false;
+    if (!home.primary && !home.left || this.matches(home) || this.held()) return false;
     if (this.at(7) && this.key(this.at(7)) !== home.shield && World.freeBagSlots() < 1) { this.waiting = 'Wearing your combat gear needs one free bag slot to take off the off-hand item.'; return false; }
     if (this.looping(home) || this.petWait() || !Cmd.move(World.pose())) return false;
     this.remember(home); Loot.suspend(); Hunt.state = 'buff'; this.run = this.create(home, []); this.run.restoring = true; this.run.combat = true;
@@ -402,6 +449,7 @@ const BuffGear = {
   // entry: { party: true, id, due() (still wanted), cast() (sent), shows() (on the member), ended() (gone with the weapon) }.
   startParty(set, entry) {
     if (this.run || this.blocked()) return false;
+    if (now() < this.swapHold) { this.waiting = 'The game would not change weapons; trying again shortly.'; return false; }
     const home = this.home(), why = this.problem(home, [set]);
     if (why) { this.waiting = why; return false; }
     if (this.petWait() || !Cmd.move(World.pose())) return false;
@@ -410,15 +458,15 @@ const BuffGear = {
     this.message = 'Equipping ' + set.name + ' for party buffs.';
     return true;
   },
-  move(source, destination, resent = false) {
+  move(source, destination, tries = 1) {
     const r = this.run, from = this.key(this.at(source)), to = this.key(this.at(destination));
     if (!from || !Cmd.spaced('inventory-move')) return;
-    if (Cmd.raw({ kind: 'inventory-move', source, destination, quantity: 0 }, resent ? 'Buff gear: move equipment again' : 'Buff gear: move equipment')) {
+    if (Cmd.raw({ kind: 'inventory-move', source, destination, quantity: 0 }, tries > 1 ? 'Buff gear: move equipment again' : 'Buff gear: move equipment')) {
       this.sentAt = now();
-      r.pending = { source, destination, from, to, at: now(), seenAt: now(), counted: 0, calm: 0, resent };
+      r.pending = { source, destination, from, to, at: now(), seenAt: now(), counted: 0, calm: 0, tries, resent: tries > 1 };
     }
   },
-  refusedText(p, what) { return `The game refused to move ${what} (slot ${p.source} to ${p.destination}) twice${p.error ? ' (' + p.error + ')' : ''}`; },
+  refusedText(p, what) { return `The game refused to move ${what} (slot ${p.source} to ${p.destination}) ${p.tries > 2 ? p.tries + ' times' : 'twice'}${p.error ? ' (' + p.error + ')' : ''}`; },
   refusedMove(r, p, what) {
     const text = this.refusedText(p, what);
     r.pending = null;
@@ -430,20 +478,29 @@ const BuffGear = {
       return true;
     }
     if (!this.weapon(this.at(6))) { this.fail(text + '; no weapon is worn.'); return true; }
-    this.recovery = r.home; this.autoRestore = true; this.restoreAt = now() + BUFF_COMBAT_HOLD_MS; this.combatAt = now(); this.run = null;
-    this.message = text + '; hunting goes on with what is worn, and the combat gear is tried again in five minutes.';
-    Log.warn(this.message);
+    this.later(text + '; hunting goes on with what is worn.');
     return true;
   },
   equip(set) {
     if (this.matches(set)) return true;
     const weapon = this.lookup(set, set.weapon), shield = this.lookup(set, set.shield);
-    if (!weapon || !this.weapon(weapon) || set.shield && (!shield || !this.homeLike(set, this.run.home) && !this.offhand(shield))) { this.fail('Required equipment missing or ambiguous.'); return false; }
+    if (!weapon || !this.weapon(weapon) || set.shield && (!shield || !this.homeLike(set, this.run.home) && !this.offhand(shield))) {
+      const r = this.run, other = this.combat();
+      if (set !== r.home) this.giveUpSwap('Buff gear missing or ambiguous.');
+      else if (this.weapon(weapon)) r.home = { ...set, shield: null };
+      else if (other && other.weapon !== set.weapon) r.home = other;
+      else this.fail('Required equipment missing or ambiguous.');
+      return false;
+    }
     if (this.at(7) && this.key(this.at(7)) !== set.shield) {
       const gp = World.gp;
       let empty = -1;
       for (let slot = gp.equipmentSlotCount || 13; slot < gp.inventorySlotCount; slot++) if (!this.at(slot)) { empty = slot; break; }
-      if (empty < 0) { this.fail('No bag space to remove the off-hand item.'); return false; }
+      if (empty < 0) {
+        if (this.run.restoring || !this.run.queue.length) this.later('No bag space to take off the off-hand item.');
+        else this.giveUpSwap('No bag space to take off the off-hand item.');
+        return false;
+      }
       this.move(7, empty); return false;
     }
     if (weapon.slot !== 6) { this.move(weapon.slot, 6); return false; }
@@ -454,35 +511,40 @@ const BuffGear = {
     if (!this.run) return this.begin();
     const r = this.run, gp = World.gp;
     if (r.character !== World.charName || r.profile !== Settings.profile) { this.reset(); return false; }
-    if (!World.inWorld() || World.isDead()) { this.interrupt('World change or death interrupted buff swaps.', true); return false; }
-    if (Manual.lastAt !== r.manualAt) { this.fail('Manual control interrupted buff swaps.'); return true; }
-    if (now() - r.at > 120000) { this.fail('Buff gear cycle timed out.'); return true; }
+    if (!World.inWorld() || World.isDead()) { this.interrupt('World change or death interrupted buff swaps.'); return false; }
+    if (Manual.lastAt !== r.manualAt) { this.interrupt('Manual control interrupted buff swaps.'); return true; }
+    if (now() - r.at > 120000 && !r.pending) { this.later('Buff gear cycle timed out.'); return true; }
     if (!Hunt.running && !r.party || r.signature !== this.signature()) this.cancel();
     // Party buffs also go out while hunting is stopped; your own buffs only while hunting.
     if (!Hunt.running) for (const q of r.queue) q.buffs = q.buffs.filter(e => e.party);
     if (r.pending) {
-      const p = r.pending, t = now(), swapped = this.key(this.at(p.destination)) === p.from && this.key(this.at(p.source)) === p.to;
+      const p = r.pending, t = now(), bag = gp.equipmentSlotCount || 13, src = this.key(this.at(p.source)), dst = this.key(this.at(p.destination));
+      const swapped = p.destination >= bag ? src !== p.from && this.items().some(i => i.slot >= bag && this.key(i) === p.from) : dst === p.from && (src === p.to || src !== p.from);
       Loot.watchLock();
       const lock = Loot.lock, own = !!lock && lock.owner === 'gear' && lock.at >= p.at;
       if (own) p.lockSeen = true;
       if (!gp.inventoryPending || own && !swapped) p.counted += t - p.seenAt;
       p.calm = gp.inventoryPending ? 0 : p.calm + (t - p.seenAt <= BUFF_MOVE_WATCH_MS ? t - p.seenAt : 0);
       p.seenAt = t;
-      if (!gp.inventoryPending && swapped) r.pending = null;
+      if (!gp.inventoryPending && swapped) {
+        r.pending = null;
+        if (p.destination < bag) this.fits.add(p.from);
+      }
       else {
         const item = this.at(p.source) || this.at(p.destination), what = item ? item.name || Items.name(item.refObjId) : 'an item';
         // Nothing moved and nothing is pending: the game refused it (level, class). Skip that weapon, put gear back, carry on.
         const unchanged = !gp.inventoryPending && p.calm > BUFF_MOVE_REFUSED_MS && this.key(this.at(p.source)) === p.from && this.key(this.at(p.destination)) === p.to;
-        if (unchanged && !p.resent && (p.lockSeen || p.error)) {
+        if (unchanged && p.tries < BUFF_MOVE_TRIES && (p.lockSeen || p.error)) {
           if (!Loot.petInFlight()) {
-            this.move(p.source, p.destination, true);
+            this.move(p.source, p.destination, p.tries + 1);
             if (r.pending !== p) Log.info(`The game did not take the move of ${what} (slot ${p.source} to ${p.destination}); sending it once more.`);
           }
           return true;
         }
         const refused = unchanged, expired = p.counted > BUFF_MOVE_COUNTED_MS, timedOut = expired || t - p.at > BUFF_MOVE_TOTAL_MS;
         const chosen = p.destination === 6 && p.from === r.home.weapon || p.destination === 7 && p.from === r.home.shield;
-        if (refused && (r.restoring || !r.queue.length) && r.home.primary && chosen) {
+        const restoring = r.restoring || !r.queue.length;
+        if (refused && restoring && r.home.primary && chosen) {
           r.pending = null;
           // A refused shield: the primary stays, with the shield worn before if there was one. A refused primary: what was worn.
           r.home = p.destination === 7 ? { ...r.home, shield: this.shield(this.findAny(r.worn.shield)) ? r.worn.shield : null } : r.worn;
@@ -490,8 +552,8 @@ const BuffGear = {
           this.message = r.refused; return true;
         }
         if (r.combat && (refused || timedOut)) {
-          const n = this.strike('combat'); this.run = null;
-          this.message = `The game would not move ${what}; your combat gear stays as it is for ${n > 1 ? 'five minutes' : BUFF_COMBAT_RETRY_MS / 1000 + ' s'}.`;
+          const fit = this.fit(r.home.weapon), n = this.strike('combat', fit); this.run = null;
+          this.message = `The game would not move ${what}; your combat gear stays as it is for ${n > 1 && !fit ? 'five minutes' : BUFF_COMBAT_RETRY_MS / 1000 + ' s'}.`;
           if (n <= 2) Log.warn(this.message);
           return true;
         }
@@ -500,16 +562,17 @@ const BuffGear = {
           this.message = r.refused + ' Restoring combat gear.';
           return true;
         }
-        if (refused && !r.restoring && r.queue[0]?.set.auto && (p.destination === 6 || p.destination === 7 && p.from === r.queue[0].set.shield)) {
+        if (refused && !r.restoring && r.queue[0]?.set.auto && !this.fit(p.from) && (p.destination === 6 || p.destination === 7 && p.from === r.queue[0].set.shield)) {
           this.bad.add(p.from); r.pending = null; r.queue.shift();
           r.refused = `The game would not equip ${what}; another weapon is tried next time.`; this.message = r.refused + ' Restoring combat gear.';
           return true;
         }
         if (refused && p.resent) return this.refusedMove(r, p, what);
+        if (refused && restoring) { this.later(`The game would not move ${what}.`); return true; }
         if (timedOut) {
-          if (expired && r.queue[0]?.set.auto && p.destination === 6 && !this.chosenKey(p.from)) this.bad.add(p.from);
           const busy = expired ? '' : ` The game's inventory stayed busy with ${gp.inventoryPending && lock ? 'another action (' + lock.owner + ')' : 'other actions'} for ${Math.round((t - p.at) / 1000)} s.`;
-          this.fail(`Equipment move unconfirmed (${what}, slot ${p.source} to ${p.destination}); ${p.resent ? 'sent twice' : 'no retry sent'}.${busy}`);
+          if (!restoring) this.swapHold = now() + BUFF_HOLD_MS;
+          this.later(`Equipment move unconfirmed (${what}, slot ${p.source} to ${p.destination}); ${p.resent ? 'sent ' + (p.tries > 2 ? p.tries + ' times' : 'twice') : 'no retry sent'}.${busy}`);
         }
         return true;
       }
@@ -526,7 +589,7 @@ const BuffGear = {
       r.effects.push(p); r.cast = null;
     }
     if (Combat.busy() || gp.inventoryPending || World.isSitting() || World.local()?.mountedOn || Loot.pressed() || Loot.petInFlight()) return true;
-    if (Restock.activeShop() || gp.storage || gp.exchange?.open || gp.exchange?.requesting || gp.stall?.phase && gp.stall.phase !== 'none' || gp.returnScroll) { this.fail('Buff swaps interrupted by another game action.'); return true; }
+    if (Restock.activeShop() || gp.storage || gp.exchange?.open || gp.exchange?.requesting || gp.stall?.phase && gp.stall.phase !== 'none' || gp.returnScroll) { this.interrupt('Buff swaps interrupted by another game action.'); return true; }
     if (r.restoring || !r.queue.length) {
       this.message = 'Restoring combat gear.';
       if (!this.equip(r.home)) return true;
@@ -539,6 +602,7 @@ const BuffGear = {
         this.message = 'A buff ended after changing weapons; skipped until buff settings change.';
       }
       if (this.message === 'Restoring combat gear.') this.message = (r.refused ? r.refused + ' ' : '') + 'Combat gear restored.';
+      if (!r.refused) this.setMark(null);
       this.run = null; this.recovery = null; return true;
     }
     // Many casts in one change: past BUFF_RUN_BUDGET_MS the rest waits for the next change, well before the timeout.
@@ -640,7 +704,7 @@ const BuffGear = {
     }
     box.append(UI.button('Restore combat gear', () => this.restore()), UI.button('Use current gear', () => {
       if (this.run || World.gp?.inventoryPending) return UI.toast('Wait for the current equipment move to settle.', 'warn');
-      this.recovery = null; this.message = 'Current gear accepted. Review it before hunting.';
+      this.recovery = null; this.setMark(null); this.message = 'Current gear accepted. Review it before hunting.';
     }));
     this.note = el('p', this.status(), 'muted'); box.append(this.note); parent.append(box);
   },

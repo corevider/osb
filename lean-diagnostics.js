@@ -1,5 +1,5 @@
 // Explicit report fields only: never export raw logs, profiles or game snapshots.
-const TOWN_PHASES = ['recall', 'recall-wait', 'revive-arrival', 'walk-arrival', 'service-wait', 'walk-storage', 'open-storage', 'store', 'close-storage', 'walk-vendor', 'open-vendor', 'buy', 'close-vendor', 'walk-smith', 'open-smith', 'sell', 'gear', 'repair', 'close-smith', 'walk-armor', 'open-armor', 'close-armor', 'walk-accessory', 'open-accessory', 'close-accessory', 'walk-gate', 'open-gate', 'mall-reverse', 'reverse', 'reverse-wait', 'leave', 'settle'];
+const TOWN_PHASES = ['recall', 'recall-wait', 'revive-arrival', 'walk-arrival', 'service-wait', 'walk-storage', 'open-storage', 'store', 'close-storage', 'walk-vendor', 'open-vendor', 'buy', 'close-vendor', 'walk-smith', 'open-smith', 'sell', 'gear', 'repair', 'close-smith', 'walk-armor', 'open-armor', 'close-armor', 'walk-accessory', 'open-accessory', 'close-accessory', 'mall-reverse', 'reverse', 'reverse-wait', 'leave', 'settle'];
 const Diagnostics = {
   history: [], errors: [], stops: [], last: '', started: false,
   number(value) { return Number.isFinite(value) ? value : null; },
@@ -99,7 +99,7 @@ const Diagnostics = {
     const blocked = Town.blocked();
     if (blocked) return 'Town return blocked: ' + blocked + '.';
     const c = Town.cfg();
-    if (['arrival', 'vendor', 'smith', ...(Town.walks() ? [] : ['gate']), ...(c.petFull ? ['storage'] : [])].some(role => !c[role])) return 'Town return blocked: save missing service points in Supplies.';
+    if (['arrival', 'vendor', 'smith', ...(c.petFull ? ['storage'] : [])].some(role => !c[role])) return 'Town return blocked: save missing service points in Supplies.';
     if (!Town.scroll(0x09ec)) return 'Town return blocked: return scroll missing.';
     if (Town.validate()) return 'Town return blocked: check refill targets, low-stock thresholds and gold.';
     return Town.reason() ? 'Town return: preparing departure.' : '';
@@ -145,7 +145,7 @@ const Diagnostics = {
     if (Trap.run) return Trap.message;
     if (Chase.owns()) return Chase.message || 'Checking obstacle approach.';
     if (BuffGear.run) return BuffGear.run.restoring ? 'Buff gear: restoring combat equipment.' : 'Buff gear: swapping or casting.';
-    if (BuffGear.recovery) return 'Buff gear: manual equipment review needed. ' + String(BuffGear.message).slice(0, 160);
+    if (BuffGear.recovery) return 'Buff gear: ' + (BuffGear.autoRestore ? '' : 'manual equipment review needed. ') + String(BuffGear.message).slice(0, 160);
     if (Alchemy.pending) return Alchemy.run ? 'Alchemy: waiting for the server result.' : 'Alchemy stopped; outstanding result unconfirmed.';
     if (Alchemy.run) return 'Alchemy: preparing the next attempt.';
     if (Alchemy.queue) return 'Alchemy queue: moving to the next step.';

@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/nixxane/opensro-bot-lean.git",
   "branch": "main",
-  "commit": "eaf271c995f9c62b499b3fceebba15f48f2cc2ec",
-  "version": "1.2.289",
-  "date": "2026-11-26",
+  "commit": "4ace97bfa192643574d6e73c2e9a65d9d07f1c22",
+  "version": "1.2.297",
+  "date": "2026-12-01",
   "skipped": [
     {
       "commit": "5ee4da1",
@@ -28,6 +28,46 @@
     {
       "commit": "eaf271c",
       "reason": "follow-up to 26b2538, the live dashboard reload"
+    },
+    {
+      "commit": "651638d",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "55da33c",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "8536633",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "0e9d84c",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "9464823",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "df2537d",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "a763a25",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "3d25e11",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "8b7fd65",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "68c239f",
+      "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
     }
   ]
 }
