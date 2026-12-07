@@ -1,4 +1,3 @@
-// Town service owns the whole recall -> warehouse -> shop -> smith -> reverse trip.
 // Without a reverse scroll (or with Back to the hunting spot: Walk) the trip ends after the services and WalkBack walks back.
 const TOWN_REVERSE = { recall: 2, death: 3 };
 // An inventory transaction the game never answered: how long to wait for the game to settle before reloading the page.
@@ -560,12 +559,8 @@ const Town = {
     this.enter(this.firstStop());
   },
   firstStop() { const t = this.trip; return t.order[0] ? 'walk-' + t.order[0] : this.closeNext('close-'); },
-  // The services in visiting order. Potions come before repair and selling, unless bag selling is on, which sells and
-  // repairs first so a full bag has room to buy. A full bag also sells before the warehouse: pet loot reaches the
-  // warehouse through a free bag slot.
   order(full) {
-    const sellFirst = this.trip?.sellFirst;
-    const order = !sellFirst ? ['storage', 'vendor', 'smith'] : full ? ['smith', 'storage', 'vendor'] : ['storage', 'smith', 'vendor'];
+    const order = this.trip?.sellFirst && full ? ['smith', 'storage', 'vendor'] : ['storage', 'smith', 'vendor'];
     order.push(...['armor', 'accessory'].filter(role => this.trip?.shops?.[role]));
     const route = order.filter(role => role !== 'storage' || this.cfg().storage);
     const skipped = route.filter(role => !this.needs(role));
@@ -588,7 +583,7 @@ const Town = {
     return true;
   },
   closeNext(phase) {
-    const order = this.trip?.order || this.order(false), role = phase.replace(/^close-/, ''), next = order[order.indexOf(role) + 1];
+    const order = this.trip?.order || this.order(false), role = phase.replace(/^close-/, ''), at = order.indexOf(role), next = at < 0 ? undefined : order[at + 1];
     if (next) return 'walk-' + next;
     if (this.reverses()) return 'reverse';
     return !this.walks() && !this.trip?.recovery && !MallBuyer.reverseBlocked() ? 'mall-reverse' : 'leave';

@@ -3,13 +3,14 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync(__dirname + '/osb.user.js', 'utf8');
 const isolated = source.slice(0, source.lastIndexOf('installWorkerHook();')) +
-  'globalThis.bot = {AutoStart, RenderControl, Activity, World, Settings, Updates, Diagnostics, Reports, Alchemy, AlchemyBuy, ALCHEMY_MERCHANT, goldText, parseGold, BuffGear, Icons, Assets, Hook, Cmd, Hunt, Loot, Restock, Trade, WalkBack, Navigation, ClipRoute, Route, RouteCheck, Learned, Display, Wardrobe, WdData, LeanWardrobe, Controller, UI, Stats, Combat, Potion, Party, Protect, Assist, Town, Travel, Quest, QuestData, bus, Manual, Resurrect, Support, ItemRules, SpeedScroll, RepairHammer, Stall, SellStar, Log, AntiStuck, Chase, Trap, botProfile, ItemRules, Items, AutoMastery, StatPoints, ProfileShare, Setup, Trace, DEFAULT_PROFILE, PetPotion, Reconnect, Reconnect, Lure, Search, Equip, stopAll, toggleBot, userStop, RunIntent, Retry, PetAttack, MallProbe, MallBuyer, LevelSpot, ScrollBuff, boot, Ticker, Sound, LeanMap, Telemetry, Rotations, Leveling, UniqueHunt, UniqueNests, SpawnData, UniqueState, UniqueTracker, UniqueList, Emergency, Safety, HuntArea, MonsterClasses, Diag, StopCodes, Perf};\n})();';
+  'globalThis.bot = {AutoStart, RenderControl, Activity, World, Settings, Updates, Diagnostics, Reports, Alchemy, AlchemyBuy, ALCHEMY_MERCHANT, goldText, parseGold, BuffGear, Icons, Assets, Hook, Cmd, Hunt, Loot, Restock, Trade, WalkBack, Navigation, ClipRoute, Route, RouteCheck, Learned, Display, Wardrobe, WdData, LeanWardrobe, Controller, UI, Stats, Combat, Potion, Party, Protect, Assist, Town, Travel, Quest, QuestData, bus, Manual, Resurrect, Support, ItemRules, SpeedScroll, RepairHammer, Stall, SellStar, Log, AntiStuck, Chase, Trap, botProfile, ItemRules, Items, AutoMastery, StatPoints, ProfileShare, Setup, Trace, DEFAULT_PROFILE, PetPotion, Reconnect, Reconnect, Lure, Search, Equip, stopAll, toggleBot, userStop, RunIntent, Retry, PetAttack, MallProbe, MallBuyer, LevelSpot, ScrollBuff, Spirit, boot, Ticker, Sound, LeanMap, Telemetry, Rotations, Leveling, UniqueHunt, UniqueNests, SpawnData, UniqueState, UniqueTracker, UniqueList, Emergency, Safety, HuntArea, MonsterClasses, Diag, StopCodes, Perf, onSimulationMessage};\n})();';
 function fixture(document, sharedStorage) {
   let time = 100000;
   const storage = sharedStorage || new Map(), commands = [], notices = [], intervals = [], timers = [];
   const win = { addEventListener() {}, localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) } };
   const context = { window: win, document, performance: { now: () => time }, console,
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {}, clearInterval() {}, setInterval(fn, ms) { intervals.push({ fn, ms }); }, AbortController, Blob, FormData, URL, Map, Set, Date, ArrayBuffer, DataView, atob };
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {}, clearInterval() {}, setInterval(fn, ms) { intervals.push({ fn, ms }); }, AbortController, Blob, FormData, URL, Map, Set, Date, ArrayBuffer, DataView, atob,
+    ImageData: class { constructor(w, h) { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); } } };
   vm.createContext(context); vm.runInContext(isolated, context);
   const b = context.bot;
   b.UI.toast = message => notices.push(message);
@@ -877,6 +878,94 @@ test('current map coordinates fill the fields without changing the hunting spot'
   assert.equal(map.coordinateText.value, copied); assert.match(f.notices.at(-1), /copied/);
   assert.equal(f.Settings.profile.hunt.center, center); assert.equal(f.commands.length, 0);
 });
+function mapCanvas(map) {
+  const drawn = [], requested = [];
+  const ctx = new Proxy({ drawImage: (img) => drawn.push(img) }, { get: (t, k) => t[k] || (() => {}), set: () => true });
+  map.canvas = { isConnected: true, clientWidth: 400, clientHeight: 300, width: 0, height: 0, getContext: () => ctx };
+  map.followButton = {}; map.pickRow = {}; map.info = { textContent: '' };
+  map.image = (cache, path, ext) => { requested.push([path, ext]); return { path }; };
+  map.sign = () => null;
+  return { drawn, requested, render() { map.dirty = true; map.render(); } };
+}
+test('icons fall back to the .texture the game publishes when the .png is gone', async () => {
+  const f = fixture(), I = f.Icons, asked = [];
+  const ntx = new Uint8Array(28), v = new DataView(ntx.buffer);
+  v.setUint32(0, 0x3158544e, true); v.setUint32(4, 2, true); v.setUint32(8, 1, true); v.setUint32(12, 21, true); v.setUint32(16, 1, true);
+  ntx.set([0, 0, 255, 255, 255, 0, 0, 128], 20);
+  I.request = async path => {
+    asked.push(path);
+    if (path.endsWith('.png')) throw Error('not found in the game packs: ' + path);
+    return { arrayBuffer: async () => ntx.buffer };
+  };
+  let encoded = null; I.pngBlob = data => { encoded = data; return 'png-blob'; };
+  assert.equal(await I.blob('/assets/images/Media_extracted/icon/action/icon_cha_auto_attack.png'), 'png-blob');
+  assert.deepEqual(asked, ['/assets/images/Media_extracted/icon/action/icon_cha_auto_attack.png', '/assets/images/Media_extracted/icon/action/icon_cha_auto_attack.texture']);
+  assert.deepEqual([encoded.width, encoded.height, ...encoded.data], [2, 1, 255, 0, 0, 255, 0, 0, 255, 128]);
+  I.request = async () => { throw Error('Icon request timed out'); };
+  await assert.rejects(I.blob('/x/a.png'), /timed out/, 'only a missing file falls back');
+  const via = []; I.blob = async path => { via.push(path); return new Blob(['png']); };
+  assert.match(await I.url('/x/panel.png'), /^blob:/, 'panel icons and map signs go through the fallback');
+  assert.deepEqual(via, ['/x/panel.png']);
+});
+test('map draws the Jangan tomb floor the character is on, from its own tile grid', () => {
+  const f = mapFixture(), map = f.LeanMap, view = mapCanvas(map);
+  f.World.gp.pose = { regionId: 0x8005, x: -1000, y: 0, z: 2500, angle: 0 };
+  f.World.ents.set(901, { gid: 901, kind: 'monster', regionId: 0x8005, x: -900, z: 2400 });
+  f.World.ents.set(902, { gid: 902, kind: 'monster', regionId: (92 << 8) | 135, x: -900, z: 2400 });
+  f.World.ents.set(903, { gid: 903, kind: 'monster', regionId: 0x8004, x: -900, z: 2400 });
+  view.render();
+  const tiles = view.requested.map(([p]) => p.replace(/^.*minimap_d\//, ''));
+  assert.ok(tiles.includes('jinsi/qt_a01_floor03_127x129'), 'the tile under the character: ' + tiles.join(' '));
+  assert.ok(view.requested.every(([p]) => /minimap_d\/jinsi\/qt_a01_floor03_\d+x\d+$/.test(p)));
+  assert.match(map.info.textContent, /^Qin-Shi Tomb, floor 3\. You: X -100 · Y 250\./);
+  assert.match(map.info.textContent, /In view: 1 monsters/, 'only monsters on this floor are drawn');
+  for (const [regionId, floor] of [[0x8007, 1], [0x8006, 2], [0x8004, 4], [0x8003, 5], [0x8002, 6]]) {
+    view.requested.length = 0; f.World.gp.pose = { regionId, x: 0, y: 0, z: 0, angle: 0 }; view.render();
+    assert.ok(view.requested.some(([p]) => p.endsWith(`jinsi/qt_a01_floor0${floor}_128x128`)), 'floor ' + floor);
+    assert.match(map.info.textContent, new RegExp(`^Qin-Shi Tomb, floor ${floor}\\.`));
+  }
+});
+test('map picks Donwhang cave art by the navigation floor and keeps outdoor tiles outdoors', () => {
+  const f = mapFixture(), map = f.LeanMap, view = mapCanvas(map);
+  f.World.gp.pose = { regionId: 0x8001, x: 100, y: 0, z: 100, angle: 0 }; f.World.gp.navigationFloor = 2;
+  view.render();
+  assert.ok(view.requested.length && view.requested.every(([p]) => /minimap_d\/donwhang\/dh_a01_floor03_12[7-9]x12[6-8]$/.test(p)));
+  assert.match(map.info.textContent, /^Donwhang Cave, floor 3\./);
+  view.requested.length = 0; delete f.World.gp.navigationFloor; view.render();
+  assert.equal(view.requested.length, 0, 'no floor, no guessed art');
+  view.requested.length = 0; f.World.gp.pose = { regionId: 0x8013, x: 0, y: 0, z: 0, angle: 0 }; view.render();
+  assert.equal(view.requested.length, 0); assert.match(map.info.textContent, /^You: X 0 · Y 0\./, 'other dungeons still show positions');
+  view.requested.length = 0; f.World.gp.pose = { regionId: (92 << 8) | 135, x: 125, y: 0, z: 459, angle: 0 }; view.render();
+  assert.ok(view.requested.some(([p]) => p.endsWith('minimap/135x92')) && view.requested.every(([p]) => /\/minimap\/\d+x\d+$/.test(p)));
+});
+test('polygon corners and unique nests are drawn only on the map they belong to', () => {
+  const f = mapFixture(), map = f.LeanMap, view = mapCanvas(map), labels = [], arcs = [];
+  map.canvas.getContext = () => new Proxy({ arc: (x, y, r) => arcs.push(r) }, { get: (t, k) => t[k] || (() => {}), set: () => true });
+  map.label = (ctx, text) => labels.push(text);
+  const outdoor = (92 << 8) | 135;
+  f.Settings.profile.hunt.polygon = { on: false, corners: [{ regionId: 0x8005, x: -1000, y: 0, z: 2500 }, { regionId: 0x8005, x: -900, y: 0, z: 2500 }, { regionId: outdoor, x: 100, y: 0, z: 400 }] };
+  f.UniqueHunt.mapNests = () => [{ regionId: outdoor, x: 125, z: 459 }, { regionId: 0x8005, x: -950, z: 2450 }];
+  f.World.gp.pose = { regionId: 0x8005, x: -1000, y: 0, z: 2500, angle: 0 };
+  view.render();
+  assert.deepEqual(labels.filter(t => /^\d+$/.test(t)), ['1', '2'], 'only the corners on this tomb floor');
+  assert.equal(arcs.filter(r => r === 6).length, 1, 'only the nest on this tomb floor');
+  labels.length = 0; arcs.length = 0;
+  f.World.gp.pose = { regionId: outdoor, x: 125, y: 0, z: 459, angle: 0 };
+  view.render();
+  assert.deepEqual(labels.filter(t => /^\d+$/.test(t)), ['1'], 'only the outdoor corner outdoors');
+  assert.equal(arcs.filter(r => r === 6).length, 1, 'only the outdoor nest outdoors');
+});
+test('a point marked on a dungeon map becomes a hunting spot in that dungeon', () => {
+  const f = mapFixture(), map = f.LeanMap, view = mapCanvas(map);
+  f.World.gp.pose = { regionId: 0x8005, x: -1000, y: 55, z: 2500, angle: 0 };
+  view.render();
+  map.picked = map.planeLocal(map.view.X + 300, map.view.Z - 200, map.viewDungeon);
+  map.setCentre();
+  assert.deepEqual(JSON.parse(JSON.stringify(f.Settings.profile.hunt.center)), { regionId: 0x8005, x: -700, y: 55, z: 2300 });
+  f.World.gp.pose = { regionId: (92 << 8) | 135, x: 125, y: 0, z: 459, angle: 0 }; map.picked = { regionId: 0x8005, x: 1, z: 1 };
+  view.render();
+  assert.equal(map.picked, null, 'leaving the dungeon drops a mark made inside it');
+});
 test('map copy offers selected coordinates when the clipboard API is missing or refused', async () => {
   for (const navigator of [undefined, { clipboard: { writeText: async () => { throw Error('denied'); } } }]) {
     const f = mapFixture(); f.win.navigator = navigator;
@@ -886,20 +975,60 @@ test('map copy offers selected coordinates when the clipboard API is missing or 
     assert.match(f.notices.at(-1), /Clipboard unavailable/);
   }
 });
-test('map coordinate actions refuse disconnected, missing, partial and dungeon positions', async () => {
-  for (const state of ['disconnected', 'missing', 'partial', 'dungeon']) {
+test('map coordinate actions refuse disconnected, missing and partial positions', async () => {
+  for (const state of ['disconnected', 'missing', 'partial']) {
     const f = mapFixture(), map = f.LeanMap, center = f.Settings.profile.hunt.center;
     map.spotX.value = '1'; map.spotY.value = '2';
     if (state === 'disconnected') f.World.phase = 'disconnected';
     if (state === 'missing') f.World.gp = null;
     if (state === 'partial') delete f.World.gp.pose.z;
-    if (state === 'dungeon') f.World.gp.pose.regionId = 0x8001;
     let copies = 0; f.win.navigator = { clipboard: { writeText: async () => { copies++; } } };
     assert.equal(map.getCoordinates(), null); await map.copyCoordinates();
     assert.equal(map.setCoordinates(), false);
     assert.equal(copies, 0); assert.equal(f.Settings.profile.hunt.center, center);
     assert.equal(map.spotX.value, '1'); assert.equal(map.spotY.value, '2'); assert.equal(f.commands.length, 0);
   }
+});
+test('map coordinates work in a cave: get, copy and set use the dungeon own X / Y', async () => {
+  const f = mapFixture(), map = f.LeanMap; let copied = '';
+  f.World.gp.pose = { regionId: 0x8005, x: -12345, y: 66, z: 8760, angle: 0 };
+  f.win.navigator = { clipboard: { writeText: async text => { copied = text; } } };
+  assert.equal(map.getCoordinates(), 'X -1234, Y 876');
+  assert.equal(map.spotX.value, '-1234'); assert.equal(map.spotY.value, '876');
+  await map.copyCoordinates(); assert.equal(copied, 'X -1234, Y 876');
+  map.spotX.value = '-1500'; map.spotY.value = '900';
+  assert.equal(map.setCoordinates(), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.Settings.profile.hunt.center)), { regionId: 0x8005, x: -15000, y: 66, z: 9000 });
+  f.World.gp.pose = { ...f.Settings.profile.hunt.center, angle: 0 };
+  assert.equal(map.getCoordinates(), 'X -1500, Y 900', 'the saved spot reads back as typed');
+  for (const [x, y] of [['3277', '0'], ['0', '-3277'], ['1.5', '2']]) {
+    map.spotX.value = x; map.spotY.value = y; assert.equal(map.setCoordinates(), false, x + ', ' + y);
+  }
+  assert.equal(f.commands.length, 0);
+});
+test('walkers move straight in a cave instead of waiting for outdoor collision (lure, walk-back)', () => {
+  const f = fixture(); f.Navigation.scene = null;
+  f.World.gp.pose = { regionId: 0x8005, x: 0, y: 10, z: 0, angle: 0 };
+  const owner = {}, point = { regionId: 0x8005, x: 900, y: 10, z: -400 };
+  assert.deepEqual(f.Navigation.next(owner, point).point, point);
+  assert.equal(f.Lure.walk(point), false);
+  const m = f.commands.filter(c => c.kind === 'move');
+  assert.equal(m.length, 1); assert.deepEqual([m[0].destination.regionId, m[0].destination.x, m[0].destination.z], [0x8005, 900, -400]);
+  const other = f.Navigation.next(owner, { regionId: 0x8004, x: 0, y: 0, z: 0 });
+  assert.equal(other.waiting, true); assert.match(other.error, /not in this dungeon/);
+  const out = f.Navigation.next(owner, { regionId: (92 << 8) | 135, x: 0, y: 0, z: 0 });
+  assert.equal(out.waiting, true, 'from a cave to the outdoors there is no straight walk');
+});
+test('walk-back in a cave walks straight to the hunting spot on the same floor and arrives', () => {
+  const f = fixture(); f.Navigation.scene = null;
+  f.World.gp.pose = { regionId: 0x8005, x: 0, y: 10, z: 0, angle: 0 };
+  f.Settings.profile.hunt.center = { regionId: 0x8005, x: 600, y: 10, z: -300 };
+  f.WalkBack.start(); f.Controller.tick();
+  const move = f.commands.filter(c => c.kind === 'move').at(-1);
+  assert.ok(move, 'a move is sent without outdoor collision data');
+  assert.deepEqual([move.destination.regionId, move.destination.x, move.destination.z], [0x8005, 600, -300]);
+  f.World.gp.pose = { regionId: 0x8005, x: 600, y: 10, z: -300, angle: 0 }; f.advance(1000); f.Controller.tick();
+  assert.equal(f.WalkBack.active, null, 'the walk ends at the spot');
 });
 test('filters foreign ownership and permits own/party claims', () => {
   const f = fixture(), d = f.drop(); d.groundItem.ownerJid = 2;
@@ -1152,18 +1281,22 @@ test('item rules drop from the bag and the pet, one at a time, never worn gear',
 test('item codenames give race, gender, degree, type and the filters', () => {
   const f = fixture();
   for (const [id, code, name] of [[97, 'ITEM_CH_SWORD_09_C', 'Sword 9'], [4040, 'ITEM_CH_SWORD_09_C_RARE', 'Sword 9 (Sun)'], [500, 'ITEM_EU_W_LIGHT_05_SA_A', 'Light shoulder'],
-    [501, 'ITEM_EU_TSTAFF_03_A', 'Staff'], [502, 'ITEM_CH_RING_01_A', 'Ring'], [8, 'ITEM_ETC_HP_POTION_04', 'HP potion'], [503, 'ITEM_ETC_ARCHEMY_REINFORCE_RECIPE_WEAPON_A_09', 'Elixir']])
+    [501, 'ITEM_EU_TSTAFF_03_A', 'Staff'], [502, 'ITEM_CH_RING_01_A', 'Ring'], [8, 'ITEM_ETC_HP_POTION_04', 'HP potion'], [503, 'ITEM_ETC_ARCHEMY_REINFORCE_RECIPE_WEAPON_A_09', 'Elixir'],
+    [504, 'ITEM_EU_M_CLOTHES_05_BA_A', 'Robe chest'], [505, 'ITEM_EU_M_HEAVY_05_LA_A', 'Heavy legs'], [506, 'ITEM_CH_M_LIGHT_05_LA_A', 'Protector legs']])
     f.Items.data.set(id, { name, code, icon: '' });
   const pick = (k, v) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(f.ItemRules.info(k)).filter(([key]) => v.includes(key)))));
   assert.deepEqual(pick(97, ['race', 'degree', 'group', 'kind', 'sox']), { race: 'CH', degree: 9, group: 'weapon', kind: 'Sword', sox: 0 });
   assert.equal(f.ItemRules.info(4040).sox, 3, '_C_RARE is Sun');
-  assert.deepEqual(pick(500, ['race', 'gender', 'degree', 'group', 'kind', 'material']), { race: 'EU', gender: 'Female', degree: 5, group: 'armour', kind: 'Shoulder', material: 'Protector' });
+  assert.deepEqual(pick(500, ['race', 'gender', 'degree', 'group', 'kind', 'material']), { race: 'EU', gender: 'Female', degree: 5, group: 'armour', kind: 'Shoulder', material: 'Light Armor' });
   assert.deepEqual(pick(501, ['group', 'kind']), { group: 'weapon', kind: 'Staff' });
   assert.deepEqual([f.ItemRules.info(502).group, f.ItemRules.info(8).group, f.ItemRules.info(503).group], ['accessory', 'potion', 'alchemy']);
   const ids = filter => JSON.parse(JSON.stringify(f.ItemRules.list(filter).map(i => i.id)));
   assert.deepEqual(ids({ group: 'equipment', degrees: new Set([9]) }), [97, 4040]);
   assert.deepEqual(ids({ sox: 'any' }), [4040]); assert.deepEqual(ids({ sox: '3' }), [4040]); assert.deepEqual(ids({ sox: '1' }), []);
-  assert.deepEqual(ids({ race: 'EU', kind: 'Protector' }), [500]);
+  assert.deepEqual(ids({ kind: 'Light Armor' }), [500], 'EU light armour is Light Armor');
+  assert.deepEqual(ids({ kind: 'Robe' }), [504]); assert.deepEqual(ids({ kind: 'Heavy Armor' }), [505]);
+  assert.deepEqual(ids({ kind: 'Protector' }), [506], 'Protector is Chinese only');
+  assert.deepEqual(ids({ kind: 'Trouser' }), [505, 506]);
   assert.deepEqual(ids({ query: 'potion' }), [8]);
   f.ItemRules.set([502], { act: 'sell' }); assert.deepEqual(ids({ custom: true }), [502], 'custom: only items with a rule');
 });
@@ -3963,6 +4096,30 @@ test('loading positions keeps your own where the file has none or a broken one',
   const broken = await f.ProfileShare.preview(JSON.stringify({ app: 'nixxane-bot', profile: { hunt: { center: 'here' }, macro: { buffSets: [null] }, potion: { restock: { route: [1], vendor: 5, town: { gate: {} } } }, items: { gear: 3 }, wardrobe: [] } }), true);
   assert.equal(broken.backup, false); assert.equal(broken.next.hunt.center.regionId, 99); assert.equal(broken.next.macro.buffSets[0].name, 'Mine'); assert.deepEqual(plain(broken.next.potion.restock.route), []);
 });
+test('a full backup is named after the character and says when it has no hunting spot', async () => {
+  const names = [];
+  const doc = { documentElement: { append() {} }, createElement: () => { const a = { style: {}, setAttribute() {}, addEventListener() {}, click() { names.push(a.download); } }; return a; } };
+  const f = fixture(doc);
+  const realCreate = URL.createObjectURL, blobs = [];
+  URL.createObjectURL = blob => { blobs.push(blob); return 'blob:test'; };
+  try {
+    f.UI.exportBackup();
+    assert.equal(names.at(-1), 'osb-settings.json');
+    assert.match(f.notices.at(-1), /before login/);
+    f.Settings.useCharacter('Hero Two'); f.notices.length = 0;
+    f.UI.exportBackup();
+    assert.equal(names.at(-1), 'osb-settings-Hero_Two.json');
+    assert.match(f.notices.at(-1), /without a hunting spot: Hero Two/);
+    f.Settings.profile.hunt.center = { regionId: 23664, x: 25, y: 116, z: 1165 }; f.notices.length = 0;
+    f.UI.exportBackup();
+    assert.deepEqual(f.notices, [], 'a backup with a spot needs no warning');
+    const saved = JSON.parse(await blobs.at(-1).text());
+    assert.equal(saved.app, 'sro-bot-lean', 'the backup keeps its app and shape');
+    assert.deepEqual(saved.profile.hunt.center, { regionId: 23664, x: 25, y: 116, z: 1165 });
+    f.Settings.useCharacter('a/b:c'); f.UI.exportBackup();
+    assert.equal(names.at(-1), 'osb-settings-a_b_c.json', 'characters outside a file name become _');
+  } finally { URL.createObjectURL = realCreate; }
+});
 test('an OSB full backup with positions also restores the hunting area; without the tick your own stays', async () => {
   const sender = shareFixture(), q = sender.Settings.profile;
   q.hunt.polygon = { on: true, corners: [{ regionId: 5, x: 10, y: 0, z: 10 }, { regionId: 5, x: 90, y: 0, z: 10 }, { regionId: 5, x: 50, y: 0, z: 90 }] };
@@ -4602,6 +4759,42 @@ test('silent rejection evidence never transfers between monsters', () => {
   f.advance(800); f.World.applyGameplay({ ...f.World.gp, target: 31 });
   assert.equal(f.Combat.cast(500, 31), true);
   assert.equal(f.Combat.blocked(500), false);
+});
+
+test('the game clock comes from the snapshot object the game sends since its December 2026 update', () => {
+  const f = fixture();
+  f.World.simOffset = null;
+  f.onSimulationMessage({ data: { kind: 'snapshot', snapshot: { sequence: 5, timeMs: 50000, publishedAtMs: 1, acceptedInputSequence: 0 }, clock: {} } });
+  assert.equal(f.World.simNow(), 50000);
+  f.World.gp.skillCooldowns = [{ skill: 500, group: 0, startedAtMs: 49000, durationMs: 5000 }];
+  assert.equal(f.World.cooldownLeft(500), 4000, 'a skill on cooldown is seen as cooling down');
+  f.advance(1000);
+  assert.equal(f.World.cooldownLeft(500), 3000);
+  const buffer = new ArrayBuffer(32); new DataView(buffer).setFloat64(8, 70000, true);
+  f.onSimulationMessage({ data: { buffer } });
+  assert.equal(f.World.simNow(), 70000, 'the older 32-byte header buffer still works');
+  const kinded = new ArrayBuffer(16); new DataView(kinded).setFloat64(8, 80000, true);
+  f.onSimulationMessage({ data: { kind: 'snapshot', buffer: kinded } });
+  assert.equal(f.World.simNow(), 80000, 'a snapshot with a buffer and no object still works');
+  f.onSimulationMessage({ data: { kind: 'snapshot', snapshot: { timeMs: 'soon' } } });
+  f.onSimulationMessage({ data: { kind: 'snapshot', snapshot: null, buffer: new ArrayBuffer(8) } });
+  f.onSimulationMessage({ data: { kind: 'snapshot', snapshot: { timeMs: NaN } } });
+  f.onSimulationMessage({ data: { kind: 'snapshot' } });
+  assert.equal(f.World.simNow(), 80000, 'anything else leaves the clock alone');
+});
+
+test('with the snapshot object the rotation moves past a skill on cooldown instead of pressing it again', () => {
+  const f = combatFixture({ skillCooldowns: [{ skill: 500, group: 0, startedAtMs: 49000, durationMs: 5000 }] });
+  f.World.rebuildCatalog([
+    { id: 500, group: 50, level: 1, name: 'Slash', targetRequired: true, mp: 5, cooldownGroup: 0 },
+    { id: 501, group: 51, level: 1, name: 'Thrust', targetRequired: true, mp: 5, cooldownGroup: 0 }
+  ]);
+  f.World.applyGameplay({ ...f.World.gp, skills: [500, 501] });
+  f.Settings.profile.macro.rotations.normal = [{ id: 500, group: 50 }, { id: 501, group: 51 }];
+  f.World.simOffset = null;
+  f.onSimulationMessage({ data: { kind: 'snapshot', snapshot: { sequence: 9, timeMs: 50000, publishedAtMs: 1, acceptedInputSequence: 0 }, clock: {} } });
+  f.Combat.fight(f.World.ents.get(30));
+  assert.deepEqual(f.commands.map(c => c.kind === 'skill' ? c.skillId : c.kind), [501]);
 });
 
 test('a skill is not blamed for a slow game snapshot, only for a real rejection', () => {
@@ -6577,8 +6770,8 @@ test('Back to the hunting spot: Walk needs no world statue, never refills or spe
   assert.equal(f.botProfile({ potion: { restock: { town: { returnBy: 'walk' } } } }).potion.restock.town.returnBy, 'walk');
   c.returnBy = 'walk'; c.gate = null;
   assert.equal(f.Town.validate(), ''); assert.equal(f.Town.reverses(), false, 'a carried reverse scroll is kept, not used');
-  assert.deepEqual([...f.Town.order(false)], ['storage', 'vendor', 'smith']);
-  assert.equal(f.Town.closeNext('close-smith'), 'leave');
+  assert.deepEqual([...f.Town.order(false)], ['storage', 'smith', 'vendor']);
+  assert.equal(f.Town.closeNext('close-vendor'), 'leave');
   f.Town.begin(); f.Town.enter('buy'); gp.inventory.find(i => i.refObjId === 15).quantity = 50; gp.target = 61;
   gp.inventory = gp.inventory.filter(i => i.slot !== 14);
   gp.shop = { npc: 61, offers: [{ refObjId: 201, tab: 0, slot: 4, maxStack: 50, price: '50', currency: 1, previews: [{ refObjId: 201, typeFlags: 0x19ec }] }] };
@@ -6589,13 +6782,13 @@ test('reverse chosen but none carried: the vendor refill is tried, else the trip
   const f = townFixture(), gp = f.World.gp;
   gp.inventory = gp.inventory.filter(i => i.slot !== 14);
   assert.equal(f.Town.validate(), ''); assert.equal(f.Town.validate(true), '', 'revival no longer needs a reverse scroll');
-  assert.equal(f.Town.closeNext('close-smith'), 'leave');
+  assert.equal(f.Town.closeNext('close-vendor'), 'leave');
   f.Town.begin(); f.Town.enter('buy'); gp.inventory.find(i => i.refObjId === 15).quantity = 50; gp.target = 61;
   const offer = { refObjId: 201, tab: 0, slot: 4, maxStack: 50, price: '50', currency: 1, previews: [{ refObjId: 201, typeFlags: 0x19ec }] };
   gp.shop = { npc: 61, offers: [offer] }; f.Town.buy();
   assert.equal(f.commands.at(-1).kind, 'shop-buy'); assert.equal(f.commands.at(-1).slot, 4, 'a gold reverse offer is still used');
   gp.inventory.push({ slot: 14, refObjId: 201, typeFlags: 0x19ec, quantity: 2 });
-  assert.equal(f.Town.closeNext('close-smith'), 'reverse', 'with a bought reverse scroll the trip reverses');
+  assert.equal(f.Town.closeNext('close-vendor'), 'reverse', 'with a bought reverse scroll the trip reverses');
   const g = townFixture(); g.World.gp.inventory = g.World.gp.inventory.filter(i => i.slot !== 14);
   g.Town.begin(); g.Town.enter('buy'); g.World.gp.inventory.find(i => i.refObjId === 15).quantity = 50; g.World.gp.target = 61;
   g.World.gp.shop = { npc: 61, offers: [] }; g.Town.buy();
@@ -8061,7 +8254,7 @@ test('a warehouse walk that cannot get around an obstacle is skipped, other serv
   assert.equal(f.Town.trip.phase, 'walk-storage', 'first another spot beside the merchant is tried'); assert.ok(f.Town.trip.stand.storage);
   f.Town.trip.tried.storage.length = 7; delete f.Town.trip.stand.storage;
   f.Town.tick();
-  assert.ok(f.Town.trip, 'the trip carries on'); assert.equal(f.Town.trip.phase, 'walk-vendor');
+  assert.ok(f.Town.trip, 'the trip carries on'); assert.equal(f.Town.trip.phase, 'walk-smith');
   const g = townFixture(); g.Town.begin(); g.Town.enter('walk-vendor'); g.World.gp.pose.x = 50;
   g.Navigation.watch = () => 'giveup';
   g.Town.tick(); g.Town.trip.tried.vendor.length = 7; delete g.Town.trip.stand.vendor; g.Town.tick();
@@ -8755,9 +8948,9 @@ test('with bag selling on, a full bag sells at the repair merchant before potion
   assert.equal(f.World.freeBagSlots(), 0);
   f.Town.begin(); f.Town.arrived();
   assert.equal(f.Town.trip.phase, 'walk-smith');
-  for (const [from, to] of [['close-storage', 'walk-smith'], ['close-smith', 'walk-vendor'], ['close-vendor', 'reverse']]) assert.equal(f.Town.closeNext(from), to);
+  for (const [from, to] of [['close-smith', 'walk-vendor'], ['close-vendor', 'reverse']]) assert.equal(f.Town.closeNext(from), to);
   const off = townFixture(); off.Town.cfg().sellBag = false;
-  off.Town.begin(); assert.equal(off.Town.closeNext('close-storage'), 'walk-vendor'); assert.equal(off.Town.closeNext('close-vendor'), 'walk-smith');
+  off.Town.begin(); assert.equal(off.Town.closeNext('close-storage'), 'walk-smith'); assert.equal(off.Town.closeNext('close-smith'), 'walk-vendor'); assert.equal(off.Town.closeNext('close-vendor'), 'reverse', 'the reverse is used at the potion merchant');
   assert.equal(off.Town.trip.sellFirst, false);
 });
 
@@ -9151,7 +9344,7 @@ test('town rejects special-trade-only merchants as smiths and names only missing
 test('a town trip walks only to the services that have something to do', () => {
   const f = townFixture(), gp = f.World.gp;
   f.Town.begin(); f.Town.arrived();
-  assert.deepEqual([...f.Town.trip.order], ['storage', 'vendor', 'smith'], 'loot to store, potions to buy, a worn weapon to mend');
+  assert.deepEqual([...f.Town.trip.order], ['storage', 'smith', 'vendor'], 'loot to store, a worn weapon to mend, potions to buy (last: the reverse is used there)');
   f.Town.trip = null;
   f.pet.inventory = [];
   gp.inventory.find(i => i.slot === 15).quantity = 60;
@@ -9285,7 +9478,7 @@ test('town recognizes a native world reset and waits for the fresh local player 
   f.World.applyEvent({ kind: 'reset', epoch: 2 }); f.World.gp.pose.x = 350;
   f.Town.tick(); assert.equal(f.Town.trip.phase, 'recall-wait');
   f.World.applyEvent({ kind: 'spawn', entity: { gid: 1, kind: 'player', regionId: 1, x: 350, y: 0, z: 100, appearanceState: [0], movementMode: 0 } });
-  f.Town.tick(); assert.equal(f.Town.trip.phase, 'walk-vendor');
+  f.Town.tick(); assert.equal(f.Town.trip.phase, 'walk-smith');
 });
 test('town arrival still needs travel confirmation, settled state and the configured area', () => {
   const f = townFixture(); f.Town.cfg().arrivalRadius = 100; f.Town.tick(); f.World.gp.pose.x = 100;
@@ -10995,7 +11188,7 @@ test('a town walk that is stuck goes to the town start first, then on to the ser
   f.World.gp.pose.x = 40; stuck = 1; f.Town.tick();
   assert.equal(f.Town.trip.phase, 'walk-storage', 'stuck again: another spot beside the merchant, no second detour');
   f.Town.trip.tried.storage.length = 7; delete f.Town.trip.stand.storage; stuck = 1; f.Town.tick();
-  assert.equal(f.Town.trip.phase, 'walk-vendor', 'every spot tried: the old fallback');
+  assert.equal(f.Town.trip.phase, 'walk-smith', 'every spot tried: the old fallback');
   const g = townFixture(); g.Town.begin(); g.Town.enter('walk-vendor');
   let plans = 0; g.Navigation.next = () => { plans++; return { error: 'No walkable route found.' }; };
   for (let i = 0; i < 6; i++) { g.advance(100); g.Town.tick(); }
@@ -13301,7 +13494,7 @@ test('zero-setup leveling walks back after town trips and deaths; with leveling 
   c.returnBy = 'reverse';
   f.Town.begin(true);
   assert.equal(f.Town.reverses(), true);
-  assert.equal(f.Town.closeNext('close-smith'), 'reverse');
+  assert.equal(f.Town.closeNext('close-vendor'), 'reverse');
   assert.equal(f.Town.trip.reverseChoice, 3, 'death location chosen');
   f.Town.fail('reset');
   f.Settings.profile.leveling.on = true;
@@ -13673,4 +13866,36 @@ test('bug reports show the zero-setup leveling move and build without names or p
   f.Leveling.move.phase = 'something else'; L.build = 'nonsense';
   s = f.Diagnostics.snapshot(); assert.equal(s.levelingMove, null); assert.equal(s.levelingBuild, null);
   assert.ok(!JSON.stringify(s).includes('Tester'));
+});
+
+test('Devil Spirit skills are castable and kept up while hunting when the switch is on', () => {
+  const f = fixture();
+  f.World.rebuildCatalog([
+    { id: 3001, group: 3001, level: 1, name: 'Destroy the Devil', active: true, targetRequired: false, targets: 1, durationMs: 600000 },
+    { id: 3002, group: 3002, level: 1, name: 'Monster Defence Ignore', active: true, targetRequired: true, targets: 1, durationMs: 600000 },
+    { id: 3003, group: 3003, level: 1, name: 'Aimed', active: true, targetRequired: true, targets: 16 },
+  ]);
+  f.World.applyGameplay({ ...f.World.gp, skills: [], spiritSkills: [3001, 3002, 3003] });
+  f.Settings.profile.macro.buffs = [];
+  f.advance(600000);
+  assert.equal(f.World.learned(3001), true, 'a lent skill counts as castable');
+  assert.equal(f.Combat.buffs(true), false, 'off by default');
+  f.Settings.profile.macro.spirit = true;
+  assert.equal(f.Combat.buffs(false), false, 'not while walking back');
+  assert.equal(f.Combat.buffs(true), true);
+  assert.equal(f.commands.at(-1).skillId, 3001);
+  assert.equal(f.Settings.profile.macro.buffs.length, 0, 'the saved buff list is left alone');
+  f.World.gp.buffSlots = [{ state: 'active', effect: { gid: 1, skill: 3001, remainingMs: 600000, receivedAtMs: f.World.simNow() } }];
+  f.advance(2000);
+  assert.equal(f.Combat.buffs(true), true);
+  assert.equal(f.commands.at(-1).skillId, 3002, 'a self-castable target skill is aimed at the character');
+  assert.equal(f.commands.at(-1).gid, f.World.localGid());
+  f.World.gp.buffSlots.push({ state: 'active', effect: { gid: 1, skill: 3002, remainingMs: 600000, receivedAtMs: f.World.simNow() } });
+  f.advance(2000); f.commands.length = 0;
+  assert.equal(f.Combat.buffs(true), false, 'both up; the enemy-only skill is never a buff');
+  f.World.applyGameplay({ ...f.World.gp, spiritSkills: [] });
+  assert.equal(f.World.learned(3001), false, 'a lapsed Spirit lends nothing');
+  assert.match(f.Spirit.status(), /No Devil Spirit skills/);
+  assert.equal(f.botProfile({ macro: { buffs: [] } }).macro.spirit, false, 'settings saved before the switch existed load with it off');
+  assert.equal(f.botProfile({ macro: { spirit: true } }).macro.spirit, true, 'the switch is saved');
 });

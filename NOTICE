@@ -1,8 +1,8 @@
 OSB is a modified version of nixxane/opensro-bot-lean
 (https://github.com/nixxane/opensro-bot-lean), which was adapted from TSK's OpenSRO Assistant.
 
-Base: nixxane/opensro-bot-lean commit 4ace97bfa192643574d6e73c2e9a65d9d07f1c22 (version 1.2.297),
-taken on 2026-12-01. OSB 2.0.0 started from version 1.2.212 and has since taken upstream's changes up to this commit.
+Base: nixxane/opensro-bot-lean commit d145dedd1989e11b7a0827bd9d269a25160dcedf (version 1.2.307),
+taken on 2026-12-07. OSB 2.0.0 started from version 1.2.212 and has since taken upstream's changes up to this commit.
 The record of the last upstream commit OSB took is UPSTREAM.json.
 
 Copyright nixxane and the contributors of opensro-bot-lean. Changes in OSB: Copyright Corevider.
@@ -54,5 +54,14 @@ Changes made by OSB (GPL-2.0-or-later, section 2a), 2026-11-02:
   core, so the buff swap fixes are re-implemented on OSB's own buff gear code, which keeps its lock-aware move checks and
   resends a move only when the game showed it handled the move. A backup loaded with positions also restores the
   hunting area. Switching the town cycle on no longer asks for a world statue.
+- The upstream port of 1.2.298 to 1.2.307 takes the game clock from the snapshot object the game sends since its
+  December 2026 update (1.2.305), the town trip that ends at the potion merchant (1.2.298), Devil Spirit skills (1.2.299,
+  off by default), the map of the Jangan dungeon and Donwhang Cave (1.2.300), walking and coordinates in caves (1.2.301),
+  icons from .texture files (1.2.302), European armour types in the item filter (1.2.304) and full backups named after
+  the character (1.2.307). Upstream made the clock change in its clean-room core, which OSB does not take, so it is
+  re-implemented as build-time replacements on OSB's vendor core. The map's polygon corners and unique nests follow
+  the dungeon map too. Backups keep OSB's file name, osb-settings-<character>.json. The Appearance studio fix (1.2.303)
+  is not needed, because OSB's wardrobe core already checks for the missing function, and the new Discord invite
+  (1.2.306) is not taken.
 
 Each port of upstream changes updates the base commit, the version and the date above, and UPSTREAM.json.

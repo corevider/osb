@@ -299,6 +299,11 @@ const Navigation = {
   // arrivalRadius of it is the plan, not a fallback.
   next(owner, destination, recorded = false, arrivalRadius = 0, near = false) {
     const pose = World.pose(), previous = owner.travel;
+    if (!recorded && pose && (pose.regionId & DUNGEON)) {
+      owner.travel = null;
+      if (destination?.regionId === pose.regionId) return { point: destination, direct: true };
+      return { waiting: true, error: 'The destination is not in this dungeon (or not on this floor).' };
+    }
     if (!this.scene || (pose.regionId & DUNGEON)) {
       if (!this.scene && pose && !(pose.regionId & DUNGEON) && !recorded) { this.missingSince = this.missingSince || now(); this.missingAt = now(); }
       return recorded ? { point: destination } : { waiting: true, error: this.error || 'Waiting for game collision data. Reload the game if attached late, or record a walking route.' };

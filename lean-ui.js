@@ -732,8 +732,12 @@ const UI = {
     this.pane.scrollTop = scroll;
   },
   exportBackup() {
+    const who = Settings.profileKey.startsWith('profile:') && Settings.profileKey !== 'profile:default' ? Settings.profileKey.slice(8) : '';
     const url = URL.createObjectURL(new Blob([JSON.stringify({ app: 'sro-bot-lean', version: VERSION, profile: Settings.profile }, null, 2)], { type: 'application/json' }));
-    const link = el('a'); link.href = url; link.download = 'osb-settings.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const file = who ? 'osb-settings-' + who.replace(/[^\w.-]+/g, '_') + '.json' : 'osb-settings.json';
+    const link = el('a'); link.href = url; link.download = file; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (!who) this.toast('Exported the settings from before login, not a character\'s: log the character in first to export its own settings and hunting spot.', 'warn');
+    else if (!Settings.profile.hunt.center) this.toast('Exported without a hunting spot: ' + who + ' has none saved yet. Set one on the map (or start the bot at the spot), then export again.', 'warn');
   },
   // The classic window's menu bar: shortcuts to things that already exist elsewhere in the panel.
   makeMenubar() {
@@ -918,6 +922,7 @@ const UI = {
   section_combatBuffs(host) {
     const H = () => Settings.profile.hunt, M = () => Settings.profile.macro, P = () => Settings.profile.potion, C = () => Restock.cfg();
       BuffGear.draw(host);
+      Spirit.draw(host);
       const buffs = this.group('Buffs'); this.skillList(buffs, M().buffs, true);
       host.append(buffs);
   },
@@ -1092,8 +1097,8 @@ const UI = {
       for (const [icon, label, detail] of [
         ['mall_return_scroll', 'Return scroll', () => town().arrival ? count(0x09ec) + ' in bag' : 'arrival not saved'],
         ['mall_warehouse_ticket', 'Warehouse', () => town().storage ? 'saved' : 'not saved'],
-        ['all_potion_03', 'Potions', () => town().vendor ? 'saved' : 'not saved'],
         ['mall_repair_hammer', 'Repair', () => town().smith ? 'saved' : 'not saved'],
+        ['all_potion_03', 'Potions', () => town().vendor ? 'saved' : 'not saved'],
         ['mall_reverse_return_scroll', 'Way back', () => Town.walks() ? 'walks back' : count(0x19ec) ? count(0x19ec) + ' reverse in bag' : MallBuyer.reverseBlocked() ? 'no reverse: walks back' : 'buys one from the Item mall']]) {
         const step = el('li'), slot = el('span', null, 'skill-icon'), note = el('small', detail());
         slot.append(el('span', label[0], 'fallback')); Icons.paint(slot, `item\\etc\\${icon}.ddj`);
@@ -1580,7 +1585,7 @@ const UI = {
       input.value = f[key]; input.addEventListener('change', () => { f[key] = input.value; refresh(); });
       const label = el('label', null, 'field'); label.append(el('span', title), input); return label;
     };
-    const kinds = ['Head', 'Shoulder', 'Chest', 'Hand', 'Trouser', 'Boot', 'Shield', 'Garment', 'Protector', 'Armor', 'Necklace', 'Earring', 'Ring',
+    const kinds = ['Head', 'Shoulder', 'Chest', 'Hand', 'Trouser', 'Boot', 'Shield', 'Garment', 'Protector', 'Armor', 'Robe', 'Light Armor', 'Heavy Armor', 'Necklace', 'Earring', 'Ring',
       'Blade', 'Sword', 'Glaive', 'Spear', 'Bow', '1HSword', '2HSword', 'Axe', 'X-Bow', 'Dagger', 'Staff', 'W-Rod', 'C-Rod', 'Harp'];
     const search = el('input'); search.type = 'search'; search.placeholder = 'Find an item (name, code or id)'; search.value = f.query; search.setAttribute('aria-label', 'Find an item');
     search.addEventListener('input', () => { f.query = search.value; refresh(); });
@@ -1679,6 +1684,7 @@ const UI = {
     Stats.sample(); Stats.render();
     Alchemy.refresh(); Setup.refresh(); Stall.refresh();
     if (this.is('Combat', 'Buffs & imbue') && BuffGear.note) BuffGear.note.textContent = BuffGear.status();
+    if (this.is('Combat', 'Buffs & imbue') && Spirit.note) Spirit.note.textContent = Spirit.status();
     Reports.render();
     const diagnosticState = Diagnostics.sample();
     if (this.waitNote) this.waitNote.textContent = this.waitNote.title = Diagnostics.lines(diagnosticState);

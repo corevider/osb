@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/nixxane/opensro-bot-lean.git",
   "branch": "main",
-  "commit": "4ace97bfa192643574d6e73c2e9a65d9d07f1c22",
-  "version": "1.2.297",
-  "date": "2026-12-01",
+  "commit": "d145dedd1989e11b7a0827bd9d269a25160dcedf",
+  "version": "1.2.307",
+  "date": "2026-12-07",
   "skipped": [
     {
       "commit": "5ee4da1",
@@ -68,6 +68,14 @@
     {
       "commit": "68c239f",
       "reason": "clean-room core rewrite, not taken: OSB keeps its vendor core; a separate decision"
+    },
+    {
+      "commit": "404bf19",
+      "reason": "not needed: the bug is in the clean-room core-wardrobe.js, which calls Items.slotName unguarded; OSB's wardrobe core is built from the vendor core and already checks that Items.slotName exists"
+    },
+    {
+      "commit": "0067b38",
+      "reason": "new Discord invite for upstream; OSB has no Discord button"
     }
   ]
 }

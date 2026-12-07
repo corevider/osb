@@ -1,9 +1,18 @@
 // Map page: the game's own minimap tiles on a canvas, with the hunting area, monsters, party and players.
-// Outdoors only: positions become absolute units (region x * 1920 + x, region z * 1920 + z; Z grows north, drawn up).
-// One minimap tile (minimap/<rx>x<rz>, 256 px) covers one 1920-unit region. Dungeons have no tiles here yet.
-// The live game ships tiles as .texture (NTX1: DXT-compressed, decoded here); older builds as .png.
 // It only reads game state; the one setting it changes is the hunting spot, and only when the player asks.
 const MAP_ART = '/assets/images/Media_extracted/';
+const MAP_DUNGEON_ORIGIN = 128;
+const MAP_TOMB = [[0x8007, 1, 126, 129, 125, 132], [0x8006, 2, 117, 138, 123, 132], [0x8005, 3, 116, 139, 116, 139],
+  [0x8004, 4, 118, 137, 117, 138], [0x8003, 5, 119, 137, 118, 137], [0x8002, 6, 123, 132, 123, 132]];
+function dungeonMapArt(regionId, floor) {
+  const tomb = MAP_TOMB.find(t => t[0] === regionId);
+  if (tomb) return { name: 'Qin-Shi Tomb, floor ' + tomb[1], base: MAP_ART + 'minimap_d/jinsi/qt_a01_floor0' + tomb[1] + '_', box: tomb.slice(2) };
+  if (regionId === 0x8001) {
+    const ok = Number.isInteger(floor) && floor >= 0 && floor < 4;
+    return { name: 'Donwhang Cave' + (ok ? ', floor ' + (floor + 1) : ''), base: ok ? MAP_ART + 'minimap_d/donwhang/dh_a01_floor0' + (floor + 1) + '_' : null, box: [127, 129, 126, 128] };
+  }
+  return null;
+}
 // Monster class colours, as the game's own map window draws them.
 const MAP_CLASS_COLOR = { normal: '#e0e0e0', champion: '#7fb8ff', giant: '#ffd65a', party: '#ff9b4a', elite: '#c78bff', unique: '#ff5a5a', titan: '#ff3dd0' };
 const LeanMap = {
@@ -20,12 +29,22 @@ const LeanMap = {
     if (rx < 0 || rx > 255 || rz < 0 || rz > 127) return null;
     return { regionId: (rz << 8) | rx, x: X - rx * SECTOR, z: Z - rz * SECTOR };
   },
+  plane(p) {
+    const rid = Number(p?.regionId ?? p?.region);
+    if (!isNum(rid) || !isNum(p.x) || !isNum(p.z)) return null;
+    if (!(rid & DUNGEON)) { const s = this.space(p); return s && { ...s, dungeon: 0 }; }
+    return { X: p.x + MAP_DUNGEON_ORIGIN * SECTOR, Z: p.z + MAP_DUNGEON_ORIGIN * SECTOR, dungeon: rid };
+  },
+  planeLocal(X, Z, dungeon) {
+    if (!dungeon) return this.local(X, Z);
+    return { regionId: dungeon, x: X - MAP_DUNGEON_ORIGIN * SECTOR, z: Z - MAP_DUNGEON_ORIGIN * SECTOR };
+  },
   // A tile or sign image, loaded once from the game's packs. Missing tiles (open sea) are remembered quietly.
   image(cache, path) {
     const hit = cache.get(path);
     if (hit) return hit.img;
     const entry = { img: null }; cache.set(path, entry);
-    const load = cache === this.tiles ? this.tile(path) : Icons.request(path).then(blob => createImageBitmap(blob));
+    const load = cache === this.tiles ? this.tile(path) : Icons.blob(path).then(blob => createImageBitmap(blob));
     load.then(img => { entry.img = img; this.dirty = true; }, e => {
       entry.missing = true;
       if (!/not found in the game packs/i.test(e?.message || '') && e?.message !== this.lastTileError) { this.lastTileError = e?.message; Log.warn('Map tile ' + path + ': ' + e?.message); }
@@ -35,62 +54,10 @@ const LeanMap = {
   },
   // A tile: the .texture the live game publishes, else the .png of older builds. Resolves to a drawable or null.
   async tile(path) {
-    try { return await this.ntxImage(new Uint8Array(await (await Icons.request(path + '.texture')).arrayBuffer())); }
+    try { return await createImageBitmap(Icons.ntxData(new Uint8Array(await (await Icons.request(path + '.texture')).arrayBuffer()))); }
     catch (e) { if (!/not found in the game packs/i.test(e.message)) throw e; }
     const blob = await Icons.request(path + '.png');
     return createImageBitmap(blob);
-  },
-  // NTX1 header (20 bytes, little endian): magic, width, height, format (21 = BGRA, DXT1/3/5 four-cc), mip count;
-  // then the mips, largest first. Only the first mip is drawn. Same layout as the game client's native textures.
-  ntxImage(bytes) {
-    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (bytes.length < 20 || v.getUint32(0, true) !== 0x3158544e) throw Error('not a native texture');
-    const w = v.getUint32(4, true), h = v.getUint32(8, true), code = v.getUint32(12, true);
-    if (!w || !h || w > 2048 || h > 2048) throw Error('bad texture size');
-    const out = new ImageData(w, h), px = out.data, blocks = { 0x31545844: 8, 0x33545844: 16, 0x35545844: 16 }[code];
-    if (code === 21) {
-      if (bytes.length < 20 + w * h * 4) throw Error('truncated texture');
-      for (let i = 0; i < w * h * 4; i += 4) { px[i] = bytes[20 + i + 2]; px[i + 1] = bytes[20 + i + 1]; px[i + 2] = bytes[20 + i]; px[i + 3] = bytes[20 + i + 3]; }
-      return createImageBitmap(out);
-    }
-    if (!blocks) throw Error('unsupported texture format');
-    const cols = Math.ceil(w / 4), rows = Math.ceil(h / 4);
-    if (bytes.length < 20 + cols * rows * blocks) throw Error('truncated texture');
-    const pal = new Uint8Array(16);
-    for (let by = 0; by < rows; by++) for (let bx = 0; bx < cols; bx++) {
-      const at = 20 + (by * cols + bx) * blocks, color = at + (blocks === 16 ? 8 : 0);
-      const c0 = v.getUint16(color, true), c1 = v.getUint16(color + 2, true), three = blocks === 8 && c0 <= c1;
-      for (let k = 0; k < 2; k++) {
-        const c = k ? c1 : c0, r = c >> 11, g = (c >> 5) & 63, b = c & 31;
-        pal[k * 4] = (r << 3) | (r >> 2); pal[k * 4 + 1] = (g << 2) | (g >> 4); pal[k * 4 + 2] = (b << 3) | (b >> 2); pal[k * 4 + 3] = 255;
-      }
-      for (let ch = 0; ch < 3; ch++) {
-        const a = pal[ch], b = pal[4 + ch];
-        pal[8 + ch] = Math.floor(three ? (a + b) / 2 : (2 * a + b) / 3);
-        pal[12 + ch] = three ? 0 : Math.floor((a + 2 * b) / 3);
-      }
-      pal[11] = 255; pal[15] = three ? 0 : 255;
-      const sel = v.getUint32(color + 4, true);
-      for (let p = 0; p < 16; p++) {
-        const x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
-        if (x >= w || y >= h) continue;
-        const s = ((sel >>> (p * 2)) & 3) * 4, o = (y * w + x) * 4;
-        px[o] = pal[s]; px[o + 1] = pal[s + 1]; px[o + 2] = pal[s + 2]; px[o + 3] = pal[s + 3];
-        if (code === 0x33545844) px[o + 3] = ((bytes[at + (p >> 1)] >>> ((p & 1) * 4)) & 15) * 17;
-        else if (code === 0x35545844) px[o + 3] = this.dxt5Alpha(bytes, at, p);
-      }
-    }
-    return createImageBitmap(out);
-  },
-  dxt5Alpha(bytes, at, p) {
-    const a0 = bytes[at], a1 = bytes[at + 1], bit = p * 3, byte = at + 2 + (bit >> 3);
-    const s = ((bytes[byte] | ((bytes[byte + 1] ?? 0) << 8)) >>> (bit & 7)) & 7;
-    if (s === 0) return a0;
-    if (s === 1) return a1;
-    if (a0 > a1) return Math.floor(((8 - s) * a0 + (s - 1) * a1) / 7);
-    if (s === 6) return 0;
-    if (s === 7) return 255;
-    return Math.floor(((6 - s) * a0 + (s - 1) * a1) / 5);
   },
   sign(name) { return this.image(this.signs, MAP_ART + 'interface/minimap/mm_sign_' + name + '.png'); },
   draw(parent) {
@@ -110,7 +77,7 @@ const LeanMap = {
       UI.button('Clear mark', () => { this.picked = null; this.dirty = true; this.render(); }));
     box.append(stage, this.info, this.pickRow);
     const H = () => Settings.profile.hunt;
-    const saved = H().center && this.space(H().center) ? displayCoords(H().center) : null;
+    const saved = H().center && this.plane(H().center) ? displayCoords(H().center) : null;
     this.spotX = el('input'); this.spotY = el('input');
     for (const [input, key] of [[this.spotX, 'x'], [this.spotY, 'y']]) {
       input.type = 'number'; input.step = '1'; input.value = saved ? saved[key] : '';
@@ -126,13 +93,13 @@ const LeanMap = {
     const current = el('div', null, 'map-current-position');
     current.append(UI.field('Current', this.coordinateText), UI.button('Get position', () => this.getCoordinates()), UI.button('Copy', () => { void this.copyCoordinates(); }));
     const coordinates = el('div', null, 'map-position');
-    coordinates.append(spotHeader, spotFields, el('p', 'Outdoor X / Y coordinates in metres.', 'muted'), current);
+    coordinates.append(spotHeader, spotFields, el('p', 'X / Y in metres, as the game\'s minimap shows them. In a dungeon they are that dungeon\'s own (this floor).', 'muted'), current);
     const spots = el('div', null, 'level-spots'), spotLevel = el('input');
     spotLevel.type = 'number'; spotLevel.min = '1'; spotLevel.max = '150'; spotLevel.step = '1';
     const drawSpots = () => {
       spots.textContent = '';
       for (const s of LevelSpot.list()) {
-        const c = this.space(s.center) ? displayCoords(s.center) : null;
+        const c = this.plane(s.center) ? displayCoords(s.center) : null;
         spots.append(UI.row(el('span', 'From level ' + s.level + (c ? ': ' + c.x + ', ' + c.y : '')), UI.button('Remove', () => { LevelSpot.remove(s.level); drawSpots(); })));
       }
     };
@@ -194,7 +161,7 @@ const LeanMap = {
     });
     c.addEventListener('pointermove', e => {
       const at = this.toWorld(e);
-      const local = at && this.local(at.X, at.Z), shown = local && displayCoords(local);
+      const local = at && this.planeLocal(at.X, at.Z, this.viewDungeon), shown = local && displayCoords(local);
       this.coords.textContent = shown ? `X ${shown.x} · Y ${shown.y}` : '';
       const d = this.drag;
       if (!d || !d.view) return;
@@ -205,7 +172,7 @@ const LeanMap = {
     const up = e => {
       const d = this.drag; this.drag = null;
       if (!d || d.moved || e.type === 'pointercancel') return;
-      const at = this.toWorld(e), local = at && this.local(at.X, at.Z);
+      const at = this.toWorld(e), local = at && this.planeLocal(at.X, at.Z, this.viewDungeon);
       if (local && this.cornerClicks) this.addCorner(local);
       else if (local) { this.picked = local; this.dirty = true; this.render(); }
     };
@@ -220,7 +187,7 @@ const LeanMap = {
   zoom(f) { this.upp = clamp(this.upp * f, 1.5, 30); this.dirty = true; },
   getCoordinates() {
     const pose = World.inWorld() ? World.pose() : null;
-    if (!this.space(pose)) { UI.toast('Current outdoor coordinates unavailable.', 'warn'); return null; }
+    if (!this.plane(pose)) { UI.toast('Current coordinates unavailable.', 'warn'); return null; }
     const coords = displayCoords(pose);
     this.spotX.value = coords.x; this.spotY.value = coords.y;
     const text = `X ${coords.x}, Y ${coords.y}`;
@@ -241,10 +208,12 @@ const LeanMap = {
   },
   setCoordinates() {
     const x = this.spotX.value.trim(), y = this.spotY.value.trim();
-    const X = Number(x), Y = Number(y);
-    const point = x && y && Number.isInteger(X) && Number.isInteger(Y) && this.local((X + 135 * 192) * 10, (Y + 92 * 192) * 10);
-    if (!point) { UI.toast('Enter valid outdoor X / Y coordinates (whole metres).', 'warn'); return false; }
-    if (!World.inWorld() || !this.space(World.pose())) { UI.toast('Enter the outdoor world to set a hunting spot.', 'warn'); return false; }
+    const X = Number(x), Y = Number(y), whole = x && y && Number.isInteger(X) && Number.isInteger(Y);
+    const pose = World.inWorld() ? World.pose() : null, here = this.plane(pose);
+    if (!here) { UI.toast('Enter the game to set a hunting spot.', 'warn'); return false; }
+    const point = !whole ? null : here.dungeon ? (Math.abs(X * 10) <= 32767 && Math.abs(Y * 10) <= 32767 ? { regionId: here.dungeon, x: X * 10, z: Y * 10 } : null)
+      : this.local((X + 135 * 192) * 10, (Y + 92 * 192) * 10);
+    if (!point) { UI.toast('Enter valid X / Y coordinates (whole metres).', 'warn'); return false; }
     this.picked = point;
     this.setCentre();
     return true;
@@ -275,28 +244,29 @@ const LeanMap = {
     if (c.width !== Math.round(w * ratio) || c.height !== Math.round(h * ratio)) { c.width = Math.round(w * ratio); c.height = Math.round(h * ratio); }
     const ctx = c.getContext('2d'); ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.fillStyle = '#0b0d0a'; ctx.fillRect(0, 0, w, h);
-    const pose = World.inWorld() ? World.pose() : null, me = this.space(pose);
+    const pose = World.inWorld() ? World.pose() : null, me = this.plane(pose);
     this.followButton.disabled = this.follow && !!me;
+    if (!pose || !me) { this.pickRow.hidden = true; this.note(ctx, w, h, 'Waiting for the game…'); this.info.textContent = ''; return; }
+    if (me.dungeon !== this.viewDungeon) { this.viewDungeon = me.dungeon; this.view = null; this.picked = null; }
     this.pickRow.hidden = !this.picked;
-    if (!pose) { this.note(ctx, w, h, 'Waiting for the game…'); this.info.textContent = ''; return; }
-    if (!me) { this.note(ctx, w, h, 'There is no map for dungeons yet.'); this.info.textContent = ''; return; }
     if (this.follow || !this.view) this.view = { X: me.X, Z: me.Z };
-    const upp = this.upp, v = this.view;
+    const upp = this.upp, v = this.view, art = me.dungeon ? dungeonMapArt(me.dungeon, World.gp?.navigationFloor) : null;
     const sx = X => w / 2 + (X - v.X) / upp, sy = Z => h / 2 - (Z - v.Z) / upp;
     // Minimap tiles under the visible box.
     const x0 = v.X - w / 2 * upp, x1 = v.X + w / 2 * upp, z0 = v.Z - h / 2 * upp, z1 = v.Z + h / 2 * upp;
-    for (let rx = Math.max(0, Math.floor(x0 / SECTOR)); rx <= Math.min(255, Math.floor(x1 / SECTOR)); rx++)
-      for (let rz = Math.max(0, Math.floor(z0 / SECTOR)); rz <= Math.min(127, Math.floor(z1 / SECTOR)); rz++) {
-        const img = this.image(this.tiles, `${MAP_ART}minimap/${rx}x${rz}`);
+    const [bx0, bx1, bz0, bz1] = !me.dungeon ? [0, 255, 0, 127] : art?.base ? art.box : [1, 0, 1, 0];
+    for (let rx = Math.max(bx0, Math.floor(x0 / SECTOR)); rx <= Math.min(bx1, Math.floor(x1 / SECTOR)); rx++)
+      for (let rz = Math.max(bz0, Math.floor(z0 / SECTOR)); rz <= Math.min(bz1, Math.floor(z1 / SECTOR)); rz++) {
+        const img = me.dungeon ? this.image(this.tiles, `${art.base}${rx}x${rz}`) : this.image(this.tiles, `${MAP_ART}minimap/${rx}x${rz}`);
         if (!img) continue;
         const l = Math.floor(sx(rx * SECTOR)), t = Math.floor(sy((rz + 1) * SECTOR));
         ctx.drawImage(img, l, t, Math.ceil(sx((rx + 1) * SECTOR)) - l, Math.ceil(sy(rz * SECTOR)) - t);
       }
     // Hunting area: radius (filled) and chase distance (dashed).
-    const H = Settings.profile.hunt, centre = this.space(H.center), shape = HuntArea.polygon(H);
+    const H = Settings.profile.hunt, centre = this.plane(H.center), shape = HuntArea.polygon(H);
     if (this.areaNote) { const note = HuntArea.status(H); this.areaNote.textContent = note.text; this.areaNote.dataset.level = note.level; }
-    this.drawCorners(ctx, sx, sy, H, shape);
-    if (centre) {
+    this.drawCorners(ctx, sx, sy, H, shape, me.dungeon);
+    if (centre && centre.dungeon === me.dungeon) {
       const cx = sx(centre.X), cy = sy(centre.Z);
       ctx.save();
       ctx.setLineDash([5, 4]); ctx.strokeStyle = 'rgba(255,214,90,.55)'; ctx.lineWidth = 1;
@@ -307,8 +277,8 @@ const LeanMap = {
       ctx.restore();
     }
     for (const nest of UniqueHunt.mapNests()) {
-      const s = this.space(nest);
-      if (!s) continue;
+      const s = this.plane(nest);
+      if (!s || s.dungeon !== me.dungeon) continue;
       ctx.strokeStyle = MAP_CLASS_COLOR.unique; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(sx(s.X), sy(s.Z), 6, 0, Math.PI * 2); ctx.stroke();
     }
@@ -323,8 +293,8 @@ const LeanMap = {
     let monsters = 0, players = 0;
     for (const e of World.ents.values()) {
       if (!e || e.gid === local || e.kind === 'local-player') continue;
-      const s = this.space(e);
-      if (!s) continue;
+      const s = this.plane(e);
+      if (!s || s.dungeon !== me.dungeon) continue;
       const x = sx(s.X), y = sy(s.Z);
       if (x < -10 || y < -10 || x > w + 10 || y > h + 10) continue;
       if (e.kind === 'monster') {
@@ -346,13 +316,13 @@ const LeanMap = {
     }
     for (const m of social?.members || []) {
       if (!m || m.id === social.self || drawn.has(m.name) || m.name === social.localName) continue;
-      const s = this.space(m);
-      if (!s) continue;
+      const s = this.plane(m);
+      if (!s || s.dungeon !== me.dungeon) continue;
       put('party', clamp(sx(s.X), 6, w - 6), clamp(sy(s.Z), 6, h - 6), 9, '#5aff7a');
     }
     // A marked point (click), then you on top. Heading 0 = east, counter-clockwise; the sign points east.
     if (this.picked) {
-      const s = this.space(this.picked), x = sx(s.X), y = sy(s.Z);
+      const s = this.plane(this.picked), x = sx(s.X), y = sy(s.Z);
       ctx.strokeStyle = '#6fc1ff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(x - 11, y); ctx.lineTo(x + 11, y); ctx.moveTo(x, y - 11); ctx.lineTo(x, y + 11); ctx.stroke();
     }
@@ -366,11 +336,12 @@ const LeanMap = {
     ctx.fillStyle = '#efdaa4'; ctx.fillRect(w - bar - 12, h - 12, bar, 2); this.label(ctx, metres + ' m', w - bar - 12, h - 15, '#efdaa4');
     const shown = displayCoords(pose), distance = H.center ? dist2D(pose, H.center) : Infinity;
     const pick = this.picked && displayCoords(this.picked);
-    this.info.textContent = `You: X ${shown.x} · Y ${shown.y}. Hunting spot: ${Number.isFinite(distance) ? Math.round(distance / 10) + ' m away' : H.center ? 'another region' : 'not saved'}. In view: ${monsters} monsters, ${players} players.`
+    if (me.dungeon && !art?.base) this.label(ctx, 'No map art for this dungeon; positions only.', 8, 16, '#a09b8c');
+    this.info.textContent = (art ? art.name + '. ' : '') + `You: X ${shown.x} · Y ${shown.y}. Hunting spot: ${Number.isFinite(distance) ? Math.round(distance / 10) + ' m away' : H.center ? 'another region' : 'not saved'}. In view: ${monsters} monsters, ${players} players.`
       + (pick ? ` Marked point: X ${pick.x} · Y ${pick.y}.` : '');
   },
-  drawCorners(ctx, sx, sy, H, shape) {
-    const P = HuntArea.cfg(H), points = P.corners.map(c => this.space(c)).filter(Boolean);
+  drawCorners(ctx, sx, sy, H, shape, dungeon = 0) {
+    const P = HuntArea.cfg(H), points = P.corners.map(c => this.plane(c)).filter(s => s && s.dungeon === dungeon);
     if (!points.length) return;
     const bad = P.on && !HuntArea.shape(P.corners).valid;
     ctx.save();

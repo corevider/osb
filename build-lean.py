@@ -31,7 +31,28 @@ hook = hook.replace("          if (!(Hook.probe.passSelect && inner && inner.kin
 sim_catch_old = "    Log.error('Veri işlenemedi: ' + (err && err.message ? err.message : err));\n"
 assert hook.count(sim_catch_old) == 1
 hook = hook.replace(sim_catch_old, "    Diag.error('simulation', err, 'data');\n    Diag.silently(() => Log.error('Veri işlenemedi: ' + (err && err.message ? err.message : err)));\n")
+snapshot_call_old = "      World.onSnapshot(d.buffer);\n"
+assert hook.count(snapshot_call_old) == 1
+hook = hook.replace(snapshot_call_old, "      World.onSnapshot(d.snapshot && typeof d.snapshot === 'object' ? d.snapshot : d.buffer);\n")
 world = section('const TRANSIENT_PHASES =', '// ---------------------------------------------------------------------------\n// Probe:')
+snapshot_old = """  onSnapshot(buf) {
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 16) return;
+    const sim = new DataView(buf).getFloat64(8, true);
+    if (isNum(sim)) this.simOffset = sim - now();
+  },
+"""
+assert world.count(snapshot_old) == 1
+world = world.replace(snapshot_old, """  onSnapshot(snapshot) {
+    let sim;
+    if (snapshot instanceof ArrayBuffer) {
+      if (snapshot.byteLength < 16) return;
+      sim = new DataView(snapshot).getFloat64(8, true);
+    } else if (snapshot && typeof snapshot === 'object' && typeof snapshot.timeMs === 'number') {
+      sim = snapshot.timeMs;
+    } else return;
+    if (isNum(sim)) this.simOffset = sim - now();
+  },
+""")
 gp_call_old = "          this.applyGameplay(ev.state);\n"
 assert world.count(gp_call_old) == 1
 world = world.replace(gp_call_old, "          this.applyGameplay(ev.state, !!ev.delta);\n")
@@ -272,7 +293,7 @@ skin += '\nconst LEAN_CSS = ' + __import__('json').dumps((base / 'lean-skin.css'
 header = '''// ==UserScript==
 // @name         OSB
 // @namespace    https://github.com/corevider/osb
-// @version      2.0.21
+// @version      2.0.22
 // @homepageURL  https://github.com/corevider/osb
 // @supportURL   https://github.com/corevider/osb/issues
 // @updateURL    https://raw.githubusercontent.com/corevider/osb/main/osb.meta.js
@@ -296,7 +317,7 @@ if (W.__SRO_ASISTAN__ || W.__SRO_LEAN__) {
   console.warn('[OSB] Another SRO assistant is active. Disable it and reload to use OSB.');
   return;
 }
-const VERSION = '2.0.21';
+const VERSION = '2.0.22';
 const APP = { version: VERSION };
 Object.defineProperty(W, '__SRO_LEAN__', { value: APP });
 Object.defineProperty(W, '__SRO_ASISTAN__', { value: APP });
@@ -379,6 +400,7 @@ parts = [header, utils, (base / 'lean-settings.js').read_text(encoding='utf-8'),
          (base / 'lean-pet-potion.js').read_text(encoding='utf-8'),
          skin, icon_loader, (base / 'lean-icons.js').read_text(encoding='utf-8'),
          (base / 'lean-skills.js').read_text(encoding='utf-8'),
+         (base / 'lean-spirit.js').read_text(encoding='utf-8'),
          (base / 'lean-wardrobe-core.js').read_text(encoding='utf-8'),
          (base / 'lean-wardrobe.js').read_text(encoding='utf-8'),
          (base / 'lean-alchemy-data.js').read_text(encoding='utf-8'),
